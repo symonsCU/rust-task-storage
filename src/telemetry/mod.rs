@@ -3,24 +3,25 @@ pub mod pdh;
 pub mod system;
 
 use std::collections::{HashMap, HashSet};
-use std::mem::size_of;
+use std::mem::{size_of, zeroed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetPriorityClass, GetProcessInformation, IsProcessCritical, OpenProcess,
-    ProcessPowerThrottling, QueryFullProcessImageNameW, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetPriorityClass, GetProcessInformation, GetProcessTimes,
+    IsProcessCritical, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::actions::{enable_debug_privilege_if_elevated, execute_action, is_process_elevated, restart_as_admin};
 use crate::model::{
-    AccessState, ActionOutcome, ProcessAction, ProcessEntry, ProcessKey, SamplerCmd, SystemVitals,
-    TelemetrySnapshot,
+    AccessState, ActionOutcome, CulpritFlags, ProcessAction, ProcessEntry, ProcessKey, SamplerCmd,
+    SystemVitals, TelemetrySnapshot,
 };
-use crate::platform::win_util::nt_path_to_dos_path;
+use crate::platform::win_util::{filetime_to_u64, nt_path_to_dos_path};
 use crate::policy::evaluate_policy;
 use crate::scoring::{build_process_groups, compute_cpu_dpc, diagnose_pulse, ema, score_process};
 use nt_sys::{query_all_processes, query_process_image_path_nt, query_system_cpu_times, SysCpuTimes};
@@ -78,6 +79,12 @@ pub fn start_sampler(repaint_cb: Option<Box<dyn Fn() + Send + 'static>>) -> Samp
     }
 }
 
+const MAX_VALID_DELTA_SECS: f64 = 5.0;
+
+fn is_stale_delta(dt_secs: f64) -> bool {
+    dt_secs > MAX_VALID_DELTA_SECS
+}
+
 struct SamplerState {
     self_pid: u32,
     is_elevated: bool,
@@ -91,6 +98,7 @@ struct SamplerState {
     selected_key: Option<ProcessKey>,
     force_meta_keys: HashSet<ProcessKey>,
     vitals: SystemVitals,
+    last_snapshot: Option<TelemetrySnapshot>,
 }
 
 impl SamplerState {
@@ -112,7 +120,95 @@ impl SamplerState {
             selected_key: None,
             force_meta_keys: HashSet::new(),
             vitals: SystemVitals::default(),
+            last_snapshot: None,
         }
+    }
+
+    fn rebaseline(&mut self, now: Instant) {
+        self.prev_tick_at = Some(now);
+        self.prev_sys_cpu = Some(query_system_cpu_times());
+        self.prev_net = query_physical_net_octets();
+        if let Some(pdh) = &mut self.pdh {
+            pdh.reprime();
+        }
+        if let Ok(raw_procs) = query_all_processes(&mut self.nt_scratch) {
+            let mut next_prev = HashMap::with_capacity(raw_procs.len());
+            for raw in raw_procs {
+                if raw.pid == 0 {
+                    continue;
+                }
+                let key = ProcessKey {
+                    pid: raw.pid,
+                    create_time_100ns: raw.create_time_100ns,
+                };
+                let mut entry = self.prev_procs.get(&key).copied().unwrap_or_default();
+                entry.cpu_time_100ns = raw.cpu_time_100ns;
+                entry.hard_fault_count = raw.hard_fault_count;
+                entry.read_bytes = raw.read_bytes;
+                entry.write_bytes = raw.write_bytes;
+                next_prev.insert(key, entry);
+            }
+            self.prev_procs = next_prev;
+            self.meta_cache.retain(|k, _| self.prev_procs.contains_key(k));
+        }
+    }
+
+    fn enrich_selected_meta_only(&mut self, sel: ProcessKey) -> Option<TelemetrySnapshot> {
+        let now = Instant::now();
+        let fresh = query_process_meta_for_key(sel.pid, Some(sel.create_time_100ns), now)?;
+        self.meta_cache.insert(sel, fresh.clone());
+
+        let snap = self.last_snapshot.as_mut()?;
+        let access = if fresh.access_denied_limited {
+            if self.is_elevated {
+                AccessState::ProtectedPpl
+            } else {
+                AccessState::NeedsElevation
+            }
+        } else {
+            AccessState::Accessible
+        };
+
+        let mut updated = false;
+        if let Some(entry) = snap.processes.iter_mut().find(|p| p.key == sel) {
+            entry.exe_path = fresh.exe_path.clone();
+            entry.priority_class = fresh.priority_class;
+            entry.eco_mode = fresh.eco_mode;
+            entry.is_critical = fresh.is_critical;
+            entry.policy = evaluate_policy(
+                entry.key.pid,
+                entry.ppid,
+                entry.session_id,
+                self.self_pid,
+                &entry.name,
+                entry.exe_path.as_deref(),
+                fresh.is_critical,
+            );
+            entry.access = access;
+            entry.flags.set(CulpritFlags::ECO_MODE, fresh.eco_mode == Some(true));
+            updated = true;
+        }
+
+        if updated {
+            let proc_flags: HashMap<ProcessKey, CulpritFlags> = snap
+                .processes
+                .iter()
+                .map(|p| (p.key, p.flags))
+                .collect();
+            for g in &mut snap.groups {
+                if g.children.contains(&sel) {
+                    let mut combined = CulpritFlags::default();
+                    for ck in &g.children {
+                        if let Some(f) = proc_flags.get(ck) {
+                            combined.0 |= f.0;
+                        }
+                    }
+                    g.combined_flags = combined;
+                }
+            }
+        }
+
+        Some(snap.clone())
     }
 
     fn collect_tick(&mut self) -> TelemetrySnapshot {
@@ -121,10 +217,13 @@ impl SamplerState {
             .prev_tick_at
             .map(|t| (now - t).as_secs_f64().max(0.05))
             .unwrap_or(1.0);
+        let stale_gap = self.prev_tick_at.is_some() && is_stale_delta(dt_secs);
         self.prev_tick_at = Some(now);
 
         let sys_cpu = query_system_cpu_times();
-        let (cpu_pct, dpc_irq_pct) = if let Some(prev) = self.prev_sys_cpu {
+        let (cpu_pct, dpc_irq_pct) = if stale_gap {
+            (self.vitals.cpu_pct, self.vitals.dpc_irq_pct)
+        } else if let Some(prev) = self.prev_sys_cpu {
             compute_cpu_dpc(
                 sys_cpu.kernel.saturating_sub(prev.kernel),
                 sys_cpu.user.saturating_sub(prev.user),
@@ -138,11 +237,20 @@ impl SamplerState {
         self.prev_sys_cpu = Some(sys_cpu);
 
         let mem = query_memory_stats();
-        let pdh_sample = self.pdh.as_mut().map(|p| p.sample()).unwrap_or_default();
+        let pdh_sample = if stale_gap {
+            if let Some(pdh) = &mut self.pdh {
+                pdh.reprime();
+            }
+            None
+        } else {
+            Some(self.pdh.as_mut().map(|p| p.sample()).unwrap_or_default())
+        };
 
         let (net_rx_bps, net_tx_bps) = match query_physical_net_octets() {
             Some(cur) => {
-                let rates = if let Some(prev) = self.prev_net {
+                let rates = if stale_gap {
+                    (0, 0)
+                } else if let Some(prev) = self.prev_net {
                     let rx = (cur.0.saturating_sub(prev.0) as f64 / dt_secs) as u64;
                     let tx = (cur.1.saturating_sub(prev.1) as f64 / dt_secs) as u64;
                     (rx, tx)
@@ -171,15 +279,17 @@ impl SamplerState {
         self.vitals.commit_used_bytes = mem.commit_used_bytes;
         self.vitals.commit_limit_bytes = mem.commit_limit_bytes;
         self.vitals.commit_pct = mem.commit_pct;
-        self.vitals.pages_per_sec = pdh_sample.pages_per_sec;
-        self.vitals.disk_active_pct = pdh_sample.disk_active_pct;
-        self.vitals.disk_avg_ms = pdh_sample.disk_avg_ms;
-        self.vitals.disk_queue_len = pdh_sample.disk_queue_len;
-        self.vitals.disk_read_bps = pdh_sample.disk_read_bps;
-        self.vitals.disk_write_bps = pdh_sample.disk_write_bps;
-        self.vitals.gpu_pct = pdh_sample.gpu_pct;
-        self.vitals.gpu_vram_used_bytes = pdh_sample.gpu_vram_used_bytes;
-        self.vitals.gpu_shared_used_bytes = pdh_sample.gpu_shared_used_bytes;
+        if let Some(pdh_sample) = &pdh_sample {
+            self.vitals.pages_per_sec = pdh_sample.pages_per_sec;
+            self.vitals.disk_active_pct = pdh_sample.disk_active_pct;
+            self.vitals.disk_avg_ms = pdh_sample.disk_avg_ms;
+            self.vitals.disk_queue_len = pdh_sample.disk_queue_len;
+            self.vitals.disk_read_bps = pdh_sample.disk_read_bps;
+            self.vitals.disk_write_bps = pdh_sample.disk_write_bps;
+            self.vitals.gpu_pct = pdh_sample.gpu_pct;
+            self.vitals.gpu_vram_used_bytes = pdh_sample.gpu_vram_used_bytes;
+            self.vitals.gpu_shared_used_bytes = pdh_sample.gpu_shared_used_bytes;
+        }
         self.vitals.net_rx_bps = net_rx_bps;
         self.vitals.net_tx_bps = net_tx_bps;
         self.vitals.hung_window_count = win_snap.hung_window_count;
@@ -200,32 +310,71 @@ impl SamplerState {
             };
 
             let prev = self.prev_procs.get(&key).copied();
-            let (raw_cpu, raw_faults, raw_read, raw_write) = if let Some(p) = prev {
-                let d_cpu = raw.cpu_time_100ns.saturating_sub(p.cpu_time_100ns) as f64;
-                let cpu = ((d_cpu / total_cpu_capacity_100ns) * 100.0).clamp(0.0, 100.0) as f32;
-                let faults = (raw.hard_fault_count.saturating_sub(p.hard_fault_count) as f64 / dt_secs) as f32;
-                let read = (raw.read_bytes.saturating_sub(p.read_bytes) as f64 / dt_secs) as f32;
-                let write = (raw.write_bytes.saturating_sub(p.write_bytes) as f64 / dt_secs) as f32;
-                (cpu, faults, read, write)
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
+            let (ema_cpu, ema_faults, ema_read, ema_write, ema_gpu, sustained_cpu_streak) =
+                if stale_gap {
+                    let p = prev.unwrap_or_default();
+                    (
+                        p.ema_cpu,
+                        p.ema_faults,
+                        p.ema_read_bps,
+                        p.ema_write_bps,
+                        p.ema_gpu,
+                        p.sustained_cpu_streak,
+                    )
+                } else {
+                    let (raw_cpu, raw_faults, raw_read, raw_write) = if let Some(p) = prev {
+                        let d_cpu = raw.cpu_time_100ns.saturating_sub(p.cpu_time_100ns) as f64;
+                        let cpu =
+                            ((d_cpu / total_cpu_capacity_100ns) * 100.0).clamp(0.0, 100.0) as f32;
+                        let faults = (raw.hard_fault_count.saturating_sub(p.hard_fault_count)
+                            as f64
+                            / dt_secs) as f32;
+                        let read =
+                            (raw.read_bytes.saturating_sub(p.read_bytes) as f64 / dt_secs) as f32;
+                        let write = (raw.write_bytes.saturating_sub(p.write_bytes) as f64
+                            / dt_secs) as f32;
+                        (cpu, faults, read, write)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
 
-            let ema_cpu = prev.map(|p| ema(p.ema_cpu, raw_cpu, 0.4)).unwrap_or(raw_cpu);
-            let ema_faults = prev.map(|p| ema(p.ema_faults, raw_faults, 0.4)).unwrap_or(raw_faults);
-            let ema_read = prev.map(|p| ema(p.ema_read_bps, raw_read, 0.4)).unwrap_or(raw_read);
-            let ema_write = prev.map(|p| ema(p.ema_write_bps, raw_write, 0.4)).unwrap_or(raw_write);
-            let raw_gpu = pdh_sample.gpu_proc_pct.get(&raw.pid).copied().unwrap_or(0.0);
-            let ema_gpu = prev.map(|p| ema(p.ema_gpu, raw_gpu, 0.4)).unwrap_or(raw_gpu);
-            let gpu_vram_bytes = pdh_sample.gpu_proc_vram.get(&raw.pid).copied().unwrap_or(0);
+                    let ema_cpu = prev.map(|p| ema(p.ema_cpu, raw_cpu, 0.4)).unwrap_or(raw_cpu);
+                    let ema_faults = prev
+                        .map(|p| ema(p.ema_faults, raw_faults, 0.4))
+                        .unwrap_or(raw_faults);
+                    let ema_read = prev
+                        .map(|p| ema(p.ema_read_bps, raw_read, 0.4))
+                        .unwrap_or(raw_read);
+                    let ema_write = prev
+                        .map(|p| ema(p.ema_write_bps, raw_write, 0.4))
+                        .unwrap_or(raw_write);
+                    let raw_gpu = pdh_sample
+                        .as_ref()
+                        .and_then(|s| s.gpu_proc_pct.get(&raw.pid).copied())
+                        .unwrap_or(0.0);
+                    let ema_gpu = prev.map(|p| ema(p.ema_gpu, raw_gpu, 0.4)).unwrap_or(raw_gpu);
+                    let single_core_pct = (ema_cpu * logical_cpus as f32).clamp(0.0, 100.0);
+                    let prev_streak = prev.map(|p| p.sustained_cpu_streak).unwrap_or(0);
+                    let sustained_cpu_streak = if ema_cpu >= 18.0 || single_core_pct >= 90.0 {
+                        prev_streak.saturating_add(1).min(10)
+                    } else {
+                        prev_streak.saturating_sub(1)
+                    };
+                    (
+                        ema_cpu,
+                        ema_faults,
+                        ema_read,
+                        ema_write,
+                        ema_gpu,
+                        sustained_cpu_streak,
+                    )
+                };
+
+            let gpu_vram_bytes = pdh_sample
+                .as_ref()
+                .and_then(|s| s.gpu_proc_vram.get(&raw.pid).copied())
+                .unwrap_or(0);
             let single_core_pct = (ema_cpu * logical_cpus as f32).clamp(0.0, 100.0);
-
-            let prev_streak = prev.map(|p| p.sustained_cpu_streak).unwrap_or(0);
-            let sustained_cpu_streak = if ema_cpu >= 18.0 || single_core_pct >= 90.0 {
-                prev_streak.saturating_add(1).min(10)
-            } else {
-                prev_streak.saturating_sub(1)
-            };
 
             next_prev_procs.insert(
                 key,
@@ -345,17 +494,19 @@ impl SamplerState {
         self.vitals.top_gpu_name = top_gpu.as_ref().map(|x| x.0.clone());
         self.vitals.top_gpu_pct = top_gpu.map(|x| x.1).unwrap_or(0.0);
 
-        self.vitals.cpu_history.push(self.vitals.cpu_pct);
-        self.vitals.mem_history.push(self.vitals.phys_used_pct);
-        self.vitals
-            .disk_history
-            .push(self.vitals.disk_active_pct.unwrap_or(0.0));
-        self.vitals
-            .gpu_history
-            .push(self.vitals.gpu_pct.unwrap_or(0.0));
-        let mbps = ((net_rx_bps + net_tx_bps) as f64 * 8.0 / 1_000_000.0) as f32;
-        self.vitals.net_history.push(mbps);
-        self.vitals.hung_ticks.push(self.vitals.hung_window_count > 0);
+        if !stale_gap {
+            self.vitals.cpu_history.push(self.vitals.cpu_pct);
+            self.vitals.mem_history.push(self.vitals.phys_used_pct);
+            self.vitals
+                .disk_history
+                .push(self.vitals.disk_active_pct.unwrap_or(0.0));
+            self.vitals
+                .gpu_history
+                .push(self.vitals.gpu_pct.unwrap_or(0.0));
+            let mbps = ((net_rx_bps + net_tx_bps) as f64 * 8.0 / 1_000_000.0) as f32;
+            self.vitals.net_history.push(mbps);
+            self.vitals.hung_ticks.push(self.vitals.hung_window_count > 0);
+        }
 
         let pulse = diagnose_pulse(&self.vitals, &entries);
         let groups = build_process_groups(&entries);
@@ -383,19 +534,43 @@ impl SamplerState {
 }
 
 fn query_process_meta(pid: u32, now: Instant) -> CachedMeta {
+    query_process_meta_for_key(pid, None, now).expect("unverified meta query always returns Some")
+}
+
+fn query_process_meta_for_key(
+    pid: u32,
+    expected_create_time: Option<u64>,
+    now: Instant,
+) -> Option<CachedMeta> {
     let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         let err = unsafe { GetLastError() };
+        if expected_create_time.is_some() && err != ERROR_ACCESS_DENIED {
+            return None;
+        }
         let nt_path = query_process_image_path_nt(pid)
             .map(|p| nt_path_to_dos_path(&p).unwrap_or(p).into_boxed_str());
-        return CachedMeta {
+        return Some(CachedMeta {
             exe_path: nt_path,
             priority_class: None,
             eco_mode: None,
             is_critical: None,
             access_denied_limited: err == ERROR_ACCESS_DENIED,
             refreshed_at: now,
-        };
+        });
+    }
+
+    if let Some(expected_ct) = expected_create_time {
+        if expected_ct != 0 {
+            let (mut create, mut exit, mut kernel, mut user) =
+                unsafe { (zeroed(), zeroed(), zeroed(), zeroed()) };
+            if unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) } == 0
+                || filetime_to_u64(create) != expected_ct
+            {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+        }
     }
 
     let mut path_buf = [0u16; 512];
@@ -445,14 +620,14 @@ fn query_process_meta(pid: u32, now: Instant) -> CachedMeta {
 
     unsafe { CloseHandle(handle) };
 
-    CachedMeta {
+    Some(CachedMeta {
         exe_path,
         priority_class,
         eco_mode,
         is_critical,
         access_denied_limited: false,
         refreshed_at: now,
-    }
+    })
 }
 
 fn sampler_loop(
@@ -465,6 +640,7 @@ fn sampler_loop(
     let mut interval = Duration::from_millis(1000);
     let mut paused = false;
     let mut minimized = false;
+    let mut pending_resume_sample: Option<Instant> = None;
 
     // Initial baseline + first visible sample
     let _ = state.collect_tick();
@@ -479,29 +655,53 @@ fn sampler_loop(
                 Err(_) => break,
             }
         } else {
-            match cmd_rx.recv_timeout(interval) {
+            let wait_dur = pending_resume_sample
+                .map(|t| t.saturating_duration_since(Instant::now()).min(interval))
+                .unwrap_or(interval);
+            match cmd_rx.recv_timeout(wait_dur) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
 
-        let mut should_sample = cmd.is_none();
+        let mut should_sample = false;
+        if cmd.is_none() {
+            pending_resume_sample = None;
+            should_sample = true;
+        }
         if let Some(c) = cmd {
             match c {
                 SamplerCmd::Shutdown => break,
-                SamplerCmd::ForceRefresh => should_sample = true,
+                SamplerCmd::ForceRefresh => {
+                    pending_resume_sample = None;
+                    should_sample = true;
+                }
                 SamplerCmd::SetIntervalMs(ms) => {
                     interval = Duration::from_millis(ms.max(250));
                 }
                 SamplerCmd::SetPaused(p) => {
+                    let unpaused = paused && !p;
                     paused = p;
+                    if p {
+                        pending_resume_sample = None;
+                    } else if unpaused {
+                        state.rebaseline(Instant::now());
+                        if !minimized {
+                            pending_resume_sample = Some(Instant::now() + Duration::from_millis(150));
+                        }
+                    }
                 }
                 SamplerCmd::SetMinimized(m) => {
                     let restored = minimized && !m;
                     minimized = m;
-                    if restored && !paused {
-                        should_sample = true;
+                    if m {
+                        pending_resume_sample = None;
+                    } else if restored {
+                        state.rebaseline(Instant::now());
+                        if !paused {
+                            pending_resume_sample = Some(Instant::now() + Duration::from_millis(150));
+                        }
                     }
                 }
                 SamplerCmd::SelectProcess(k) => {
@@ -510,8 +710,21 @@ fn sampler_loop(
                     if changed {
                         if let Some(sel) = k {
                             if !state.meta_cache.contains_key(&sel) {
-                                state.force_meta_keys.insert(sel);
-                                should_sample = true;
+                                if paused {
+                                    if !minimized {
+                                        if let Some(snap) = state.enrich_selected_meta_only(sel) {
+                                            if let Ok(mut guard) = snapshot_slot.lock() {
+                                                *guard = Some(snap);
+                                            }
+                                            if let Some(cb) = &repaint_cb {
+                                                cb();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    state.force_meta_keys.insert(sel);
+                                    should_sample = true;
+                                }
                             }
                         }
                     }
@@ -555,10 +768,116 @@ fn publish_snapshot(
     repaint_cb: &Option<Box<dyn Fn() + Send + 'static>>,
 ) {
     let snap = state.collect_tick();
+    state.last_snapshot = Some(snap.clone());
     if let Ok(mut guard) = snapshot_slot.lock() {
         *guard = Some(snap);
     }
     if let Some(cb) = repaint_cb {
         cb();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PulseDiagnosis, PulseSeverity, TerminationPolicy};
+
+    #[test]
+    fn stale_delta_threshold_detects_sleep_gap() {
+        assert!(!is_stale_delta(1.0));
+        assert!(!is_stale_delta(MAX_VALID_DELTA_SECS));
+        assert!(is_stale_delta(MAX_VALID_DELTA_SECS + 0.1));
+    }
+
+    #[test]
+    fn paused_select_process_enriches_meta_without_mutating_prev_tick_or_sparklines() {
+        let mut state = SamplerState::new();
+        let t0 = Instant::now() - Duration::from_secs(60);
+        state.prev_tick_at = Some(t0);
+        for v in [10.0, 20.0, 30.0] {
+            state.vitals.cpu_history.push(v);
+            state.vitals.net_history.push(v);
+        }
+
+        let self_pid = std::process::id();
+        let procs = query_all_processes(&mut state.nt_scratch).unwrap();
+        let self_raw = procs.iter().find(|p| p.pid == self_pid).unwrap();
+        let self_key = ProcessKey {
+            pid: self_pid,
+            create_time_100ns: self_raw.create_time_100ns,
+        };
+
+        let entry = ProcessEntry {
+            key: self_key,
+            ppid: self_raw.ppid,
+            session_id: self_raw.session_id,
+            name: self_raw.name.clone(),
+            exe_path: None,
+            cpu_pct: 1.0,
+            single_core_pct: 1.0,
+            cpu_sustained_streak: 0,
+            private_ws_bytes: self_raw.private_ws_bytes,
+            working_set_bytes: self_raw.working_set_bytes,
+            commit_bytes: self_raw.commit_bytes,
+            hard_faults_per_sec: 0.0,
+            io_read_bps: 0,
+            io_write_bps: 0,
+            gpu_pct: 0.0,
+            gpu_vram_bytes: 0,
+            has_visible_window: false,
+            close_hwnd: None,
+            window_title: None,
+            is_hung: false,
+            eco_mode: None,
+            priority_class: None,
+            is_critical: None,
+            policy: TerminationPolicy::Blocked,
+            access: AccessState::Accessible,
+            flags: CulpritFlags::default(),
+            sluggish_score: 0.0,
+            reasons: Vec::new(),
+            alive: true,
+        };
+        state.last_snapshot = Some(TelemetrySnapshot {
+            vitals: state.vitals.clone(),
+            pulse: PulseDiagnosis {
+                severity: PulseSeverity::Healthy,
+                headline: "Healthy".to_owned(),
+                jump_filter: None,
+            },
+            processes: vec![entry],
+            groups: Vec::new(),
+            is_elevated: state.is_elevated,
+            pdh_available: state.pdh.is_some(),
+        });
+
+        let updated = state
+            .enrich_selected_meta_only(self_key)
+            .expect("enrich_selected_meta_only should return updated snapshot");
+        assert_eq!(state.prev_tick_at, Some(t0));
+        assert_eq!(state.vitals.cpu_history.len(), 3);
+        assert_eq!(state.vitals.net_history.len(), 3);
+        let enriched = updated.processes.iter().find(|p| p.key == self_key).unwrap();
+        assert!(enriched.exe_path.is_some());
+    }
+
+    #[test]
+    fn rebaseline_and_stale_gap_preserve_sparkline_history() {
+        let mut state = SamplerState::new();
+        let _ = state.collect_tick();
+        let before_cpu_len = state.vitals.cpu_history.len();
+        let before_net_len = state.vitals.net_history.len();
+
+        // Simulate long sleep / stale prev_tick_at
+        state.prev_tick_at = Some(Instant::now() - Duration::from_secs(30));
+        let _ = state.collect_tick();
+        assert_eq!(state.vitals.cpu_history.len(), before_cpu_len);
+        assert_eq!(state.vitals.net_history.len(), before_net_len);
+
+        // Rebaseline updates prev_tick_at without pushing sparklines
+        let now = Instant::now();
+        state.rebaseline(now);
+        assert_eq!(state.prev_tick_at, Some(now));
+        assert_eq!(state.vitals.cpu_history.len(), before_cpu_len);
     }
 }
