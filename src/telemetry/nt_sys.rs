@@ -2,8 +2,10 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
-use windows_sys::Win32::Foundation::{FILETIME, NTSTATUS, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{NTSTATUS, UNICODE_STRING};
 use windows_sys::Win32::System::Threading::{GetActiveProcessorGroupCount, GetSystemTimes};
+
+use crate::platform::win_util::{filetime_to_u64, wide_slice_to_string};
 
 const STATUS_SUCCESS: NTSTATUS = 0;
 const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC0000004u32 as i32;
@@ -25,7 +27,7 @@ extern "system" {
     ) -> NTSTATUS;
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct SystemProcessInformationEx {
@@ -65,7 +67,7 @@ struct SystemProcessInformationEx {
     other_transfer_count: i64,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<SystemProcessInformationEx>() == 256);
 
 #[repr(C)]
@@ -194,7 +196,7 @@ fn parse_process_buffer(bytes: &[u8]) -> Vec<RawProcessSample> {
             let end = start + bytes.len();
             if buf_ptr >= start && buf_ptr + char_len * 2 <= end {
                 let slice = unsafe { std::slice::from_raw_parts(info.image_name.Buffer, char_len) };
-                String::from_utf16_lossy(slice).into_boxed_str()
+                wide_slice_to_string(slice).into_boxed_str()
             } else {
                 format!("PID {pid}").into_boxed_str()
             }
@@ -272,7 +274,7 @@ pub fn query_process_image_path_nt(pid: u32) -> Option<String> {
         return None;
     }
     let len = ((info.image_name.Length as usize) / 2).min(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
+    Some(wide_slice_to_string(&buf[..len]))
 }
 
 /// Queries system-wide CPU + DPC/IRQ counters across all processor groups, falling back
@@ -364,10 +366,6 @@ fn query_cpu_times_legacy() -> Option<SysCpuTimes> {
         totals.interrupt = totals.interrupt.saturating_add(item.interrupt_time.max(0) as u64);
     }
     Some(totals)
-}
-
-fn filetime_to_u64(ft: FILETIME) -> u64 {
-    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
 fn query_cpu_times_win32() -> SysCpuTimes {

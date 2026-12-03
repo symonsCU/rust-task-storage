@@ -18,6 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, GW_OWNER,
 };
 
+use crate::platform::win_util::wide_slice_to_string;
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MemoryStats {
     pub phys_used_bytes: u64,
@@ -111,7 +113,7 @@ struct EnumState {
 fn read_class_name(hwnd: HWND, buf: &mut [u16; 64]) -> String {
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     if len > 0 {
-        String::from_utf16_lossy(&buf[..len as usize])
+        wide_slice_to_string(&buf[..len as usize])
     } else {
         String::new()
     }
@@ -127,7 +129,7 @@ fn read_window_title(hwnd: HWND) -> Option<Box<str>> {
     if read <= 0 {
         None
     } else {
-        Some(String::from_utf16_lossy(&buf[..read as usize]).into_boxed_str())
+        Some(wide_slice_to_string(&buf[..read as usize]).into_boxed_str())
     }
 }
 
@@ -135,7 +137,7 @@ unsafe extern "system" fn find_core_window_pid(child: HWND, lparam: LPARAM) -> i
     let mut class_buf = [0u16; 64];
     let len = GetClassNameW(child, class_buf.as_mut_ptr(), class_buf.len() as i32);
     if len > 0 {
-        let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        let name = wide_slice_to_string(&class_buf[..len as usize]);
         if name == "Windows.UI.Core.CoreWindow" {
             let mut child_pid = 0u32;
             GetWindowThreadProcessId(child, &mut child_pid);

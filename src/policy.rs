@@ -161,4 +161,28 @@ mod tests {
             TerminationPolicy::WarnStrong
         );
     }
+
+    #[test]
+    fn blocks_session0_core_services_regardless_of_path_presence() {
+        for name in ["services.exe", "wininit.exe", "lsaiso.exe", "fontdrvhost.exe"] {
+            assert_eq!(
+                evaluate_policy(700, 500, 0, 1234, name, None, None),
+                TerminationPolicy::Blocked,
+                "{name} in session 0 with no path should be blocked"
+            );
+            assert_eq!(
+                evaluate_policy(
+                    701,
+                    500,
+                    0,
+                    1234,
+                    name,
+                    Some(r"C:\Windows\System32\svchost.exe"),
+                    None
+                ),
+                TerminationPolicy::Blocked,
+                "{name} in session 0 inside System32 should be blocked"
+            );
+        }
+    }
 }
