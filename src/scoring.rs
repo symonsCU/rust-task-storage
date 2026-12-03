@@ -1,10 +1,38 @@
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use crate::model::{
     CulpritFilter, CulpritFlags, ProcessEntry, ProcessGroup, ProcessKey, PulseDiagnosis,
     PulseSeverity, SystemVitals,
 };
+
+pub const CULPRIT_SCORE_THRESHOLD: f32 = 5.0;
+pub const CULPRIT_CPU_PCT_THRESHOLD: f32 = 5.0;
+pub const CULPRIT_GPU_PCT_THRESHOLD: f32 = 15.0;
+pub const CULPRIT_PRIVATE_BYTES_THRESHOLD: u64 = 250 * 1024 * 1024;
+pub const CULPRIT_IO_BPS_THRESHOLD: u64 = 2 * 1024 * 1024;
+
+pub fn is_culprit_process(p: &ProcessEntry) -> bool {
+    p.sluggish_score >= CULPRIT_SCORE_THRESHOLD
+        || p.is_hung
+        || p.flags.any_culprit()
+        || p.cpu_pct >= CULPRIT_CPU_PCT_THRESHOLD
+        || p.gpu_pct >= CULPRIT_GPU_PCT_THRESHOLD
+        || p.private_ws_bytes >= CULPRIT_PRIVATE_BYTES_THRESHOLD
+        || p.io_read_bps.saturating_add(p.io_write_bps) >= CULPRIT_IO_BPS_THRESHOLD
+}
+
+pub fn is_culprit_group(g: &ProcessGroup, procs: &HashMap<ProcessKey, ProcessEntry>) -> bool {
+    g.max_score >= CULPRIT_SCORE_THRESHOLD
+        || g.any_hung
+        || g.combined_flags.any_culprit()
+        || g.total_cpu_pct >= CULPRIT_CPU_PCT_THRESHOLD
+        || g.total_gpu_pct >= CULPRIT_GPU_PCT_THRESHOLD
+        || g.total_private_ws >= CULPRIT_PRIVATE_BYTES_THRESHOLD
+        || g.total_io_bps >= CULPRIT_IO_BPS_THRESHOLD
+        || g.children
+            .iter()
+            .any(|k| procs.get(k).is_some_and(is_culprit_process))
+}
 
 const SPLIT_BOUNDARIES: &[&str] = &[
     "explorer.exe",
@@ -265,11 +293,26 @@ pub fn diagnose_pulse(vitals: &SystemVitals, processes: &[ProcessEntry]) -> Puls
     }
 }
 
-fn stable_group_id(tag: u64, key_str: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    tag.hash(&mut h);
-    key_str.hash(&mut h);
-    h.finish()
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn stable_group_id_root(root_key: ProcessKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, &[0u8]);
+    h = fnv1a_update(h, &root_key.pid.to_le_bytes());
+    fnv1a_update(h, &root_key.create_time_100ns.to_le_bytes())
+}
+
+fn stable_group_id_orphan(session_id: u32, lower_name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, &[1u8]);
+    h = fnv1a_update(h, &session_id.to_le_bytes());
+    fnv1a_update(h, lower_name.as_bytes())
 }
 
 /// Groups processes via CreateTime-validated parent links (stopping at split boundaries)
@@ -318,7 +361,7 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
     let mut singleton_by_name: HashMap<(u32, String), Vec<usize>> = HashMap::new();
     let mut final_groups: Vec<ProcessGroup> = Vec::new();
 
-    for (root_key, members) in tree_buckets {
+    for (root_key, mut members) in tree_buckets {
         if members.len() == 1 {
             let idx = members[0];
             let p = &processes[idx];
@@ -327,8 +370,9 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
                 .or_default()
                 .push(idx);
         } else {
+            members.sort_by_key(|&i| (processes[i].key.create_time_100ns, processes[i].key.pid));
             final_groups.push(summarize_group(
-                stable_group_id(root_key.create_time_100ns, &processes[members[0]].name),
+                stable_group_id_root(root_key),
                 Some(root_key),
                 &members,
                 processes,
@@ -336,14 +380,15 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
         }
     }
 
-    for ((session_id, lower_name), members) in singleton_by_name {
+    for ((session_id, lower_name), mut members) in singleton_by_name {
+        members.sort_by_key(|&i| (processes[i].key.create_time_100ns, processes[i].key.pid));
         if members.len() > 1 {
             let root_key = members
                 .iter()
                 .find(|&&i| processes[i].has_visible_window)
                 .map(|&i| processes[i].key);
             final_groups.push(summarize_group(
-                stable_group_id(session_id as u64, &lower_name),
+                stable_group_id_orphan(session_id, &lower_name),
                 root_key,
                 &members,
                 processes,
@@ -352,7 +397,7 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
             let idx = members[0];
             let p = &processes[idx];
             final_groups.push(summarize_group(
-                stable_group_id(p.key.create_time_100ns, &p.name),
+                stable_group_id_root(p.key),
                 Some(p.key),
                 &[idx],
                 processes,
@@ -499,5 +544,106 @@ mod tests {
         let app_group = groups.iter().find(|g| g.display_name.as_ref() == "app_a.exe").unwrap();
         assert_eq!(app_group.children.len(), 2);
         assert!(app_group.any_hung);
+    }
+
+    #[test]
+    fn stable_group_id_invariant_across_order_members_and_transitions() {
+        let root = dummy_proc(200, 1, 1000, "app.exe");
+        let child1 = dummy_proc(201, 200, 1100, "helper1.exe");
+        let child2 = dummy_proc(202, 200, 1200, "helper2.exe");
+
+        let g_single = build_process_groups(&[root.clone()]);
+        assert_eq!(g_single.len(), 1);
+
+        let g_pair = build_process_groups(&[root.clone(), child1.clone()]);
+        assert_eq!(g_pair.len(), 1);
+        assert_eq!(g_single[0].group_id, g_pair[0].group_id);
+        assert_eq!(g_single[0].display_name, g_pair[0].display_name);
+
+        let g_rev = build_process_groups(&[child2.clone(), child1.clone(), root.clone()]);
+        assert_eq!(g_rev.len(), 1);
+        assert_eq!(g_rev[0].group_id, g_single[0].group_id);
+        assert_eq!(g_rev[0].display_name.as_ref(), "app.exe");
+        assert_eq!(g_rev[0].children, vec![root.key, child1.key, child2.key]);
+
+        // Distinct PIDs sharing identical create_time_100ns and name in different sessions must not collide
+        let mut s0 = dummy_proc(300, 1, 1000, "svc.exe");
+        s0.session_id = 0;
+        let mut s1 = dummy_proc(301, 1, 1000, "svc.exe");
+        s1.session_id = 1;
+        let g_distinct = build_process_groups(&[s0, s1]);
+        assert_eq!(g_distinct.len(), 2);
+        assert_ne!(g_distinct[0].group_id, g_distinct[1].group_id);
+    }
+
+    #[test]
+    fn orphan_group_id_and_lead_deterministic() {
+        let mut a1 = dummy_proc(401, 1, 100, "worker.exe");
+        a1.session_id = 1;
+        let mut a2 = dummy_proc(402, 1, 200, "worker.exe");
+        a2.session_id = 1;
+        a2.has_visible_window = true;
+        let mut a3 = dummy_proc(403, 1, 300, "worker.exe");
+        a3.session_id = 1;
+
+        let g_fwd = build_process_groups(&[a1.clone(), a2.clone(), a3.clone()]);
+        let g_rev = build_process_groups(&[a3, a2.clone(), a1.clone()]);
+        assert_eq!(g_fwd.len(), 1);
+        assert_eq!(g_rev.len(), 1);
+        assert_eq!(g_fwd[0].group_id, g_rev[0].group_id);
+        assert_eq!(g_fwd[0].root_key, Some(a2.key));
+        assert_eq!(g_fwd[0].children, g_rev[0].children);
+
+        let mut b1 = dummy_proc(501, 1, 100, "worker.exe");
+        b1.session_id = 2;
+        let mut b2 = dummy_proc(502, 1, 200, "worker.exe");
+        b2.session_id = 2;
+        let g_other_session = build_process_groups(&[b1, b2]);
+        assert_ne!(g_other_session[0].group_id, g_fwd[0].group_id);
+    }
+
+    #[test]
+    fn culprit_thresholds_unified_250mb() {
+        let mut p = dummy_proc(100, 1, 10, "idle.exe");
+        p.cpu_pct = 0.0;
+        p.private_ws_bytes = CULPRIT_PRIVATE_BYTES_THRESHOLD - 1;
+        p.io_read_bps = CULPRIT_IO_BPS_THRESHOLD - 1;
+        assert!(!is_culprit_process(&p));
+
+        let procs = HashMap::from([(p.key, p.clone())]);
+        let g = build_process_groups(&[p.clone()])[0].clone();
+        assert!(!is_culprit_group(&g, &procs));
+
+        p.private_ws_bytes = CULPRIT_PRIVATE_BYTES_THRESHOLD;
+        assert!(is_culprit_process(&p));
+        let g_ram = build_process_groups(&[p.clone()])[0].clone();
+        assert!(is_culprit_group(&g_ram, &procs));
+
+        p.private_ws_bytes = 1024;
+        p.io_read_bps = CULPRIT_IO_BPS_THRESHOLD / 2;
+        p.io_write_bps = CULPRIT_IO_BPS_THRESHOLD - p.io_read_bps;
+        assert!(is_culprit_process(&p));
+
+        p.io_read_bps = 0;
+        p.io_write_bps = 0;
+        p.cpu_pct = CULPRIT_CPU_PCT_THRESHOLD;
+        assert!(is_culprit_process(&p));
+
+        p.cpu_pct = 0.0;
+        p.gpu_pct = CULPRIT_GPU_PCT_THRESHOLD;
+        assert!(is_culprit_process(&p));
+
+        p.gpu_pct = 0.0;
+        p.sluggish_score = CULPRIT_SCORE_THRESHOLD;
+        assert!(is_culprit_process(&p));
+
+        // Group with low totals should still match if a child in `procs` is a culprit
+        let mut child = dummy_proc(101, 100, 20, "child.exe");
+        child.cpu_pct = 0.0;
+        child.is_hung = true;
+        let child_map = HashMap::from([(child.key, child.clone())]);
+        let mut quiet_group = g;
+        quiet_group.children = vec![child.key];
+        assert!(is_culprit_group(&quiet_group, &child_map));
     }
 }

@@ -185,4 +185,20 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn normalized_system_root_path_matches_system32_policy() {
+        let dos = crate::platform::win_util::map_nt_path_with_devices(
+            r"\SystemRoot\System32\smss.exe",
+            Some(r"C:\Windows"),
+            &[],
+        )
+        .expect("SystemRoot path should normalize");
+        assert_eq!(dos, r"C:\Windows\System32\smss.exe");
+        assert!(is_in_windows_system32(&dos));
+        assert_eq!(
+            evaluate_policy(702, 500, 0, 1234, "smss.exe", Some(&dos), None),
+            TerminationPolicy::Blocked
+        );
+    }
 }
