@@ -20,6 +20,7 @@ use crate::model::{
     AccessState, ActionOutcome, ProcessAction, ProcessEntry, ProcessKey, SamplerCmd, SystemVitals,
     TelemetrySnapshot,
 };
+use crate::platform::win_util::nt_path_to_dos_path;
 use crate::policy::evaluate_policy;
 use crate::scoring::{build_process_groups, compute_cpu_dpc, diagnose_pulse, ema, score_process};
 use nt_sys::{query_all_processes, query_process_image_path_nt, query_system_cpu_times, SysCpuTimes};
@@ -385,7 +386,8 @@ fn query_process_meta(pid: u32, now: Instant) -> CachedMeta {
     let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         let err = unsafe { GetLastError() };
-        let nt_path = query_process_image_path_nt(pid).map(|s| s.into_boxed_str());
+        let nt_path = query_process_image_path_nt(pid)
+            .map(|p| nt_path_to_dos_path(&p).unwrap_or(p).into_boxed_str());
         return CachedMeta {
             exe_path: nt_path,
             priority_class: None,
@@ -405,7 +407,8 @@ fn query_process_meta(pid: u32, now: Instant) -> CachedMeta {
     {
         Some(String::from_utf16_lossy(&path_buf[..path_len as usize]).into_boxed_str())
     } else {
-        query_process_image_path_nt(pid).map(|s| s.into_boxed_str())
+        query_process_image_path_nt(pid)
+            .map(|p| nt_path_to_dos_path(&p).unwrap_or(p).into_boxed_str())
     };
 
     let prio = unsafe { GetPriorityClass(handle) };

@@ -8,6 +8,7 @@ A lightweight Windows performance monitor and storage management utility written
 - System vitals cards with sparklines (CPU, DPC/IRQ, Memory, Disk, GPU/VRAM, UI & Network)
 - Sluggishness scoring to surface processes causing system lag
 - Process grouping, freeze-on-hover row protection, and safe process actions (Efficiency Mode, Graceful Close, Force Kill, End Tree)
+- Runs un-elevated (`asInvoker`) by default with an in-app **Restart as Admin** option for managing elevated/system processes
 - Pauses telemetry when minimized
 
 ### Storage Management

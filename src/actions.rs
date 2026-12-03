@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::model::{ActionOutcome, ProcessAction, ProcessKey, TerminationPolicy};
 use crate::platform::win_util::{
-    filetime_to_u64, open_in_explorer, to_wide_null, wide_slice_to_string,
+    filetime_to_u64, nt_path_to_dos_path, open_in_explorer, to_wide_null, wide_slice_to_string,
 };
 use crate::policy::evaluate_policy;
 use crate::telemetry::nt_sys::{
@@ -163,7 +163,7 @@ fn check_policy_and_toctou(
         )));
     };
 
-    let path = query_process_image_path_nt(key.pid);
+    let path = query_process_image_path_nt(key.pid).map(|p| nt_path_to_dos_path(&p).unwrap_or(p));
     let effective_name = resolve_effective_name(path.as_deref(), &sample.name);
     if evaluate_policy(
         key.pid,
@@ -399,7 +399,7 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
         return ActionOutcome::PidMismatch(format!("PID {} was recycled.", key.pid));
     }
 
-    let root_path = query_process_image_path_nt(root.pid);
+    let root_path = query_process_image_path_nt(root.pid).map(|p| nt_path_to_dos_path(&p).unwrap_or(p));
     let root_name = resolve_effective_name(root_path.as_deref(), &root.name);
     if evaluate_policy(
         root.pid,
@@ -519,7 +519,8 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
 }
 
 fn open_folder(path: &str) -> ActionOutcome {
-    match open_in_explorer(path, true) {
+    let resolved = nt_path_to_dos_path(path).unwrap_or_else(|| path.to_owned());
+    match open_in_explorer(&resolved, true) {
         Ok(()) => ActionOutcome::Success("Opened file location in Explorer.".to_owned()),
         Err(_) => ActionOutcome::Error("Failed to open Explorer for file location.".to_owned()),
     }

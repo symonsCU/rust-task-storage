@@ -274,4 +274,70 @@ mod tests {
         assert!(open_in_explorer("", true).is_err());
         assert!(open_in_explorer("   ", false).is_err());
     }
+
+    #[test]
+    fn map_nt_path_handles_volumes_boundaries_system_root_and_unc() {
+        let devices = vec![
+            ("C:".to_owned(), r"\Device\HarddiskVolume1".to_owned()),
+            ("D:".to_owned(), r"\Device\HarddiskVolume10".to_owned()),
+            ("E:".to_owned(), r"\Device\HarddiskVolume3".to_owned()),
+        ];
+
+        assert_eq!(
+            map_nt_path_with_devices(
+                r"\Device\HarddiskVolume3\Windows\System32\svchost.exe",
+                Some(r"C:\Windows"),
+                &devices,
+            ),
+            Some(r"E:\Windows\System32\svchost.exe".to_owned())
+        );
+
+        // Must check `\` boundary so HarddiskVolume1 never corrupts HarddiskVolume10
+        assert_eq!(
+            map_nt_path_with_devices(
+                r"\Device\HarddiskVolume10\Tools\app.exe",
+                Some(r"C:\Windows"),
+                &devices,
+            ),
+            Some(r"D:\Tools\app.exe".to_owned())
+        );
+
+        assert_eq!(
+            map_nt_path_with_devices(
+                r"\SystemRoot\System32\smss.exe",
+                Some(r"C:\Windows"),
+                &devices,
+            ),
+            Some(r"C:\Windows\System32\smss.exe".to_owned())
+        );
+        assert_eq!(
+            map_nt_path_with_devices(r"\??\D:\Tools\app.exe", None, &devices),
+            Some(r"D:\Tools\app.exe".to_owned())
+        );
+        assert_eq!(
+            map_nt_path_with_devices(r"\??\UNC\srv\share\file.exe", None, &devices),
+            Some(r"\\srv\share\file.exe".to_owned())
+        );
+        assert_eq!(
+            map_nt_path_with_devices(r"\Device\Mup\srv\share\file.exe", None, &devices),
+            Some(r"\\srv\share\file.exe".to_owned())
+        );
+        assert_eq!(map_nt_path_with_devices("", None, &devices), None);
+        assert_eq!(
+            map_nt_path_with_devices(r"\Device\UnknownVolume\foo.exe", None, &devices),
+            None
+        );
+    }
+
+    #[test]
+    fn live_nt_path_to_dos_path_resolves_current_process() {
+        let nt = crate::telemetry::nt_sys::query_process_image_path_nt(std::process::id())
+            .expect("query_process_image_path_nt should resolve self");
+        let dos = nt_path_to_dos_path(&nt).expect("nt_path_to_dos_path should resolve self");
+        let bytes = dos.as_bytes();
+        assert!(
+            bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
+            "expected DOS drive path, got {dos}"
+        );
+    }
 }
