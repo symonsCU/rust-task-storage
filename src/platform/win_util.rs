@@ -75,12 +75,18 @@ pub fn map_nt_path_with_devices(
     }
 
     // \??\UNC\server\share\... -> \\server\share\...
-    if nt_path.len() >= 8 && nt_path[..8].eq_ignore_ascii_case(r"\??\UNC\") {
+    if nt_path.len() >= 8
+        && nt_path.is_char_boundary(8)
+        && nt_path[..8].eq_ignore_ascii_case(r"\??\UNC\")
+    {
         return Some(format!(r"\\{}", &nt_path[8..]));
     }
 
     // \??\C:\... -> C:\...
-    if nt_path.len() >= 6 && nt_path[..4].eq_ignore_ascii_case(r"\??\") {
+    if nt_path.len() >= 6
+        && nt_path.is_char_boundary(4)
+        && nt_path[..4].eq_ignore_ascii_case(r"\??\")
+    {
         let rest = &nt_path[4..];
         let bytes = rest.as_bytes();
         if bytes.len() >= 2
@@ -327,6 +333,36 @@ mod tests {
             map_nt_path_with_devices(r"\Device\UnknownVolume\foo.exe", None, &devices),
             None
         );
+    }
+
+    #[test]
+    fn map_nt_path_handles_utf8_multibyte_boundaries_without_panicking() {
+        let devices = vec![("C:".to_owned(), r"\Device\HarddiskVolume1".to_owned())];
+        let sys_root = Some(r"C:\Windows");
+
+        assert_eq!(map_nt_path_with_devices(r"C:\中文\app.exe", sys_root, &devices), None);
+        assert_eq!(nt_path_to_dos_path(r"C:\中文\app.exe"), None);
+
+        assert_eq!(map_nt_path_with_devices(r"C:\ユーザー\app.exe", sys_root, &devices), None);
+        assert_eq!(nt_path_to_dos_path(r"C:\ユーザー\app.exe"), None);
+
+        assert_eq!(map_nt_path_with_devices(r"C:\😀\app.exe", sys_root, &devices), None);
+        assert_eq!(nt_path_to_dos_path(r"C:\😀\app.exe"), None);
+
+        assert_eq!(
+            map_nt_path_with_devices(r"\??\C:\中文\app.exe", sys_root, &devices),
+            Some(r"C:\中文\app.exe".to_owned())
+        );
+        assert_eq!(
+            nt_path_to_dos_path(r"\??\C:\中文\app.exe"),
+            Some(r"C:\中文\app.exe".to_owned())
+        );
+
+        assert_eq!(map_nt_path_with_devices("日本語", sys_root, &devices), None);
+        assert_eq!(nt_path_to_dos_path("日本語"), None);
+
+        assert_eq!(map_nt_path_with_devices("abあc", sys_root, &devices), None);
+        assert_eq!(nt_path_to_dos_path("abあc"), None);
     }
 
     #[test]

@@ -384,6 +384,15 @@ fn is_eligible_straggler(
         != TerminationPolicy::Blocked
 }
 
+fn should_abort_tree_on_root_outcome(outcome: &ActionOutcome) -> bool {
+    matches!(
+        outcome,
+        ActionOutcome::Error(_)
+            | ActionOutcome::ProtectedPpl(_)
+            | ActionOutcome::RequiresAdmin(_)
+    )
+}
+
 /// Evaluates CreateTime-verified descendants at execution time, aborts if root or any descendant is Blocked,
 /// and terminates top-down (parents before children) + straggler sweep.
 fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> ActionOutcome {
@@ -455,7 +464,11 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
     let mut denied_admin = 0usize;
     let mut root_failure: Option<ActionOutcome> = None;
     for (idx, target) in tree.iter().enumerate() {
-        match force_kill(*target, scratch, is_elevated) {
+        let outcome = force_kill(*target, scratch, is_elevated);
+        if idx == 0 && should_abort_tree_on_root_outcome(&outcome) {
+            return outcome;
+        }
+        match outcome {
             ActionOutcome::Success(_) => killed += 1,
             ActionOutcome::ProtectedPpl(msg) => {
                 denied_ppl += 1;
@@ -700,5 +713,14 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn end_tree_aborts_on_root_failure_and_continues_on_pid_mismatch() {
+        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::Error("critical".into())));
+        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::ProtectedPpl("ppl".into())));
+        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::RequiresAdmin("admin".into())));
+        assert!(!should_abort_tree_on_root_outcome(&ActionOutcome::PidMismatch("exited".into())));
+        assert!(!should_abort_tree_on_root_outcome(&ActionOutcome::Success("ok".into())));
     }
 }

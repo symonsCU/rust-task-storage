@@ -128,7 +128,7 @@ pub struct PdhCollector {
     c_gpu_adapter_ded: PDH_HCOUNTER,
     c_gpu_adapter_shared: PDH_HCOUNTER,
     c_gpu_proc_ded: PDH_HCOUNTER,
-    array_buf: Vec<u8>,
+    array_buf: Vec<u64>,
     name_scratch: String,
     sys_buckets: HashMap<GpuBucketKey, f64>,
     proc_buckets: HashMap<(u32, GpuBucketKey), f64>,
@@ -218,24 +218,28 @@ fn parse_pid_prefix(instance: &str) -> Option<u32> {
 
 fn read_counter_array<F>(
     counter: PDH_HCOUNTER,
-    buf: &mut Vec<u8>,
+    buf: &mut Vec<u64>,
     name_buf: &mut String,
     mut visit: F,
 ) -> CounterArrayState
 where
     F: FnMut(&str, f64),
 {
+    const _: () = assert!(
+        std::mem::align_of::<u64>() >= std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+    );
+    const MIN_BUF_BYTES: usize = 32 * 1024;
     if counter.is_null() {
         return CounterArrayState::Unavailable;
     }
-    if buf.len() < 32 * 1024 {
-        buf.resize(32 * 1024, 0);
+    if buf.len() * 8 < MIN_BUF_BYTES {
+        buf.resize(MIN_BUF_BYTES.div_ceil(8), 0);
     }
 
     let mut status = 0u32;
     let mut item_count = 0u32;
     for _ in 0..3 {
-        let mut buf_size = buf.len() as u32;
+        let mut buf_size = (buf.len() * 8) as u32;
         item_count = 0;
         status = unsafe {
             PdhGetFormattedCounterArrayW(
@@ -243,11 +247,11 @@ where
                 PDH_FMT_DOUBLE,
                 &mut buf_size,
                 &mut item_count,
-                buf.as_mut_ptr().cast(),
+                buf.as_mut_ptr().cast::<u8>().cast(),
             )
         };
-        if status == PDH_MORE_DATA && (buf_size as usize) > buf.len() {
-            buf.resize(buf_size as usize, 0);
+        if status == PDH_MORE_DATA && (buf_size as usize) > buf.len() * 8 {
+            buf.resize((buf_size as usize).div_ceil(8), 0);
             continue;
         }
         break;
@@ -319,7 +323,7 @@ impl PdhCollector {
             c_gpu_adapter_ded: c_gpu_adapter_ded.unwrap_or(null_mut()),
             c_gpu_adapter_shared: c_gpu_adapter_shared.unwrap_or(null_mut()),
             c_gpu_proc_ded: c_gpu_proc_ded.unwrap_or(null_mut()),
-            array_buf: Vec::with_capacity(64 * 1024),
+            array_buf: Vec::with_capacity((64 * 1024usize).div_ceil(8)),
             name_scratch: String::with_capacity(256),
             sys_buckets: HashMap::with_capacity(16),
             proc_buckets: HashMap::with_capacity(64),
@@ -497,5 +501,16 @@ mod tests {
             GpuBucketKey::from_parts("0x0_0x1", long_a),
             GpuBucketKey::from_parts("0x0_0x1", long_b)
         );
+    }
+
+    #[test]
+    fn array_buf_is_eight_byte_aligned_for_pdh_items() {
+        let mut buf: Vec<u64> = Vec::with_capacity((64 * 1024usize).div_ceil(8));
+        buf.resize((32 * 1024usize).div_ceil(8), 0);
+        let ptr = buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        assert!(ptr.is_aligned());
+        assert_eq!(std::mem::align_of::<u64>(), 8);
+        assert!(std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() <= 8);
+        assert_eq!(buf.len() * std::mem::size_of::<u64>(), 32 * 1024);
     }
 }

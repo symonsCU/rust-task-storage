@@ -410,6 +410,7 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
             .total_cmp(&a.max_score)
             .then_with(|| b.total_cpu_pct.total_cmp(&a.total_cpu_pct))
             .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.group_id.cmp(&b.group_id))
     });
     final_groups
 }
@@ -645,5 +646,48 @@ mod tests {
         let mut quiet_group = g;
         quiet_group.children = vec![child.key];
         assert!(is_culprit_group(&quiet_group, &child_map));
+    }
+
+    #[test]
+    fn build_process_groups_tie_order_is_deterministic_across_permutations() {
+        // Multiple distinct groups sharing identical (max_score, total_cpu_pct, display_name)
+        // must still sort identically regardless of input slice order / HashMap iteration.
+        let mut p1 = dummy_proc(101, 1, 1000, "svchost.exe");
+        p1.session_id = 0;
+        p1.cpu_pct = 0.0;
+
+        let mut p2 = dummy_proc(102, 1, 2000, "svchost.exe");
+        p2.session_id = 1;
+        p2.cpu_pct = 0.0;
+
+        let mut p3 = dummy_proc(103, 1, 3000, "svchost.exe");
+        p3.session_id = 2;
+        p3.cpu_pct = 0.0;
+
+        let mut p4 = dummy_proc(104, 1, 4000, "svchost.exe");
+        p4.session_id = 3;
+        p4.cpu_pct = 0.0;
+
+        let base = vec![p1.clone(), p2.clone(), p3.clone(), p4.clone()];
+        let expected_ids: Vec<u64> = build_process_groups(&base)
+            .into_iter()
+            .map(|g| g.group_id)
+            .collect();
+        assert_eq!(expected_ids.len(), 4);
+
+        let permutations = [
+            vec![p4.clone(), p3.clone(), p2.clone(), p1.clone()],
+            vec![p2.clone(), p4.clone(), p1.clone(), p3.clone()],
+            vec![p3.clone(), p1.clone(), p4.clone(), p2.clone()],
+            vec![p4.clone(), p1.clone(), p3.clone(), p2.clone()],
+            vec![p3.clone(), p2.clone(), p4.clone(), p1.clone()],
+        ];
+        for (idx, perm) in permutations.iter().enumerate() {
+            let ids: Vec<u64> = build_process_groups(perm)
+                .into_iter()
+                .map(|g| g.group_id)
+                .collect();
+            assert_eq!(ids, expected_ids, "permutation {idx} differed in tie order");
+        }
     }
 }
