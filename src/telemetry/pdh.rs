@@ -8,6 +8,7 @@ use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
 };
 
+use crate::platform::win_util::to_wide_null;
 use crate::scoring::clamp_pdh_active_from_idle;
 
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
@@ -55,12 +56,8 @@ impl Drop for PdhCollector {
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
-    let w = to_wide(path);
+    let w = to_wide_null(path);
     let mut counter: PDH_HCOUNTER = null_mut();
     let status = unsafe { PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut counter) };
     if status == 0 {
