@@ -287,6 +287,16 @@ impl StorageTabController {
         let _ = self.render_tab(ui, false);
     }
 
+    pub fn show_lock_results_for_test(
+        &mut self,
+        target: impl Into<String>,
+        owners: Vec<FileLockOwner>,
+    ) {
+        self.lock_checking = false;
+        self.lock_target = Some(target.into());
+        self.lock_results = Some(Ok(owners));
+    }
+
     pub fn render_tab(&mut self, ui: &mut egui::Ui, is_elevated: bool) -> StorageUiAction {
         let ctx = ui.ctx().clone();
         self.pending_action = StorageUiAction::None;
