@@ -185,6 +185,7 @@ impl StorageTabController {
                     self.lock_target = Some(target);
                     self.lock_results = Some(result);
                 }
+                StorageWorkerEvent::DupRecycleCompleted { .. } => {}
             }
         }
     }
@@ -370,6 +371,7 @@ impl StorageTabController {
                     StorageSubView::TreeView | StorageSubView::FileView => {
                         self.render_analyzer_views(ui, &ctx);
                     }
+                    StorageSubView::Duplicates => {}
                     StorageSubView::InstalledPrograms => {
                         self.render_programs_view(ui, &ctx);
                     }
@@ -1532,6 +1534,7 @@ impl StorageTabController {
                         ));
                     }
                 }
+                StorageConfirmAction::RecycleDupExtras(_) => {}
                 StorageConfirmAction::UninstallProgram(pidx) => {
                     if let Some(p) = self.state.programs.get(pidx) {
                         let cmd = if !p.uninstall_cmd.is_empty() {
