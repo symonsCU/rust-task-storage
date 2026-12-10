@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -9,11 +9,221 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use crate::platform::win_util::{expand_env_strings, to_wide_null, wide_slice_to_string};
 
 use super::model::{InstalledProgram, ProgramEvent};
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+const KNOWN_EXE_EXTS: [&str; 5] = [".exe", ".bat", ".cmd", ".com", ".msi"];
+
+pub fn decode_reg_string_value(buf: &[u16], reg_type: u32) -> Option<String> {
+    if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+        return None;
+    }
+    let decoded = wide_slice_to_string(buf);
+    let value = if reg_type == REG_EXPAND_SZ {
+        expand_env_strings(&decoded)
+    } else {
+        decoded
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub fn format_install_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let year: u32 = trimmed[0..4].parse().ok()?;
+        let month: u32 = trimmed[4..6].parse().ok()?;
+        let day: u32 = trimmed[6..8].parse().ok()?;
+        if year >= 1970 && (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+        return None;
+    }
+    if trimmed.chars().all(|c| c == '0' || c == '-') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn has_drive_or_unc_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with(r"\\")
+}
+
+fn ends_with_known_exe_ext(s: &str) -> bool {
+    KNOWN_EXE_EXTS.iter().any(|ext| {
+        s.len() >= ext.len()
+            && s.is_char_boundary(s.len() - ext.len())
+            && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    })
+}
+
+fn find_unquoted_exe_split(s: &str) -> Option<usize> {
+    let mut prev_ws = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '"' {
+            break;
+        }
+        if prev_ws && (ch == '/' || ch == '-') {
+            break;
+        }
+        for ext in KNOWN_EXE_EXTS {
+            let end = idx + ext.len();
+            if end <= s.len()
+                && s.is_char_boundary(end)
+                && s[idx..end].eq_ignore_ascii_case(ext)
+            {
+                let next_ok = end == s.len()
+                    || s[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace);
+                if next_ok {
+                    return Some(end);
+                }
+            }
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    None
+}
+
+fn tokenize_windows_args(rest: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut in_token = false;
+    let mut chars = rest.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if !in_quotes && ch.is_whitespace() {
+            if in_token {
+                args.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            continue;
+        }
+
+        if ch == '\\' {
+            let mut bs_count = 1usize;
+            while matches!(chars.peek(), Some('\\')) {
+                chars.next();
+                bs_count += 1;
+            }
+            if matches!(chars.peek(), Some('"')) {
+                current.extend(std::iter::repeat_n('\\', bs_count / 2));
+                chars.next(); // consume '"'
+                in_token = true;
+                if bs_count % 2 == 1 {
+                    current.push('"');
+                } else if in_quotes && matches!(chars.peek(), Some('"')) {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else {
+                current.extend(std::iter::repeat_n('\\', bs_count));
+                in_token = true;
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            in_token = true;
+            if in_quotes && matches!(chars.peek(), Some('"')) {
+                chars.next();
+                current.push('"');
+            } else {
+                in_quotes = !in_quotes;
+            }
+            continue;
+        }
+
+        current.push(ch);
+        in_token = true;
+    }
+
+    if in_token {
+        args.push(current);
+    }
+
+    args
+}
+
+pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let (exe, rest) = if let Some(after_open) = s.strip_prefix('"') {
+        let close_idx = after_open.find('"')?;
+        let exe = &after_open[..close_idx];
+        if exe.trim().is_empty() {
+            return None;
+        }
+        (exe, &after_open[close_idx + 1..])
+    } else if let Some(ws_idx) = s.find(char::is_whitespace) {
+        let first = &s[..ws_idx];
+        if ends_with_known_exe_ext(first)
+            || (!has_drive_or_unc_prefix(s) && !first.contains('\\') && !first.contains('/'))
+        {
+            (first, &s[ws_idx..])
+        } else if let Some(split_at) = find_unquoted_exe_split(s) {
+            (&s[..split_at], &s[split_at..])
+        } else {
+            (first, &s[ws_idx..])
+        }
+    } else {
+        (s, "")
+    };
+
+    Some((exe.to_owned(), tokenize_windows_args(rest)))
+}
+
+pub fn uninstall_program(cmd_line: &str) -> Result<(), String> {
+    let (exe, args) = parse_uninstall_command(cmd_line)
+        .ok_or_else(|| "Invalid or empty uninstall command.".to_owned())?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args);
+
+    let exe_lower = exe.to_ascii_lowercase();
+    let base_lower = Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if exe_lower.ends_with(".bat")
+        || exe_lower.ends_with(".cmd")
+        || base_lower == "cmd.exe"
+        || base_lower == "cmd"
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed to launch uninstaller: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Uninstaller exited with status {}",
+            status.code().unwrap_or(-1)
+        ))
+    }
 }
 
 fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
@@ -34,7 +244,7 @@ fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
         return None;
     }
 
-    let mut buf = vec![0u16; (bytes as usize / 2) + 1];
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
     let mut actual = (buf.len() * 2) as u32;
     let rc = unsafe {
         RegQueryValueExW(
@@ -46,20 +256,12 @@ fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
             &mut actual,
         )
     };
-    if rc != ERROR_SUCCESS {
+    if rc != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
         return None;
     }
 
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = OsString::from_wide(&buf[..len])
-        .to_string_lossy()
-        .trim()
-        .to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    let u16_len = (actual as usize / 2).min(buf.len());
+    decode_reg_string_value(&buf[..u16_len], ty)
 }
 
 fn read_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
@@ -135,6 +337,9 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
                 break;
             }
 
+            let subkey_len = (name_len as usize).min(name_buf.len());
+            let subkey_name = wide_slice_to_string(&name_buf[..subkey_len]);
+
             let mut happ: HKEY = std::ptr::null_mut();
             let rc_open =
                 unsafe { RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut happ) };
@@ -153,7 +358,9 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
                     let dedup_key = (name.to_ascii_lowercase(), version.to_ascii_lowercase());
                     if seen.insert(dedup_key) {
                         let publisher = read_reg_string(happ, "Publisher").unwrap_or_default();
-                        let install_date = read_reg_string(happ, "InstallDate").unwrap_or_default();
+                        let install_date = read_reg_string(happ, "InstallDate")
+                            .as_deref()
+                            .and_then(format_install_date);
                         let estimated_size_kb =
                             read_reg_dword(happ, "EstimatedSize").unwrap_or(0) as u64;
                         let install_location =
@@ -162,7 +369,7 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
                             read_reg_dword(happ, "SystemComponent").unwrap_or(0) == 1;
 
                         out.push(InstalledProgram {
-                            id: out.len(),
+                            id: format!("{source}:{subkey_name}"),
                             name,
                             publisher,
                             version,
@@ -193,9 +400,6 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
             .cmp(&a.estimated_size_kb)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    for (i, p) in out.iter_mut().enumerate() {
-        p.id = i;
-    }
     out
 }
 
@@ -221,20 +425,7 @@ pub fn spawn_uninstall(
     std::thread::Builder::new()
         .name("run-uninstall".into())
         .spawn(move || {
-            let res = std::process::Command::new("cmd.exe")
-                .args(["/C", &cmd_line])
-                .status()
-                .map_err(|e| format!("Failed to launch uninstaller: {e}"))
-                .and_then(|status| {
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "Uninstaller exited with status {}",
-                            status.code().unwrap_or(-1)
-                        ))
-                    }
-                });
+            let res = uninstall_program(&cmd_line);
             let _ = tx.send(ProgramEvent::UninstallFinished { name, result: res });
             let list = load_installed_programs();
             let _ = tx.send(ProgramEvent::Loaded(list));
@@ -243,4 +434,183 @@ pub fn spawn_uninstall(
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_reg_string_value_handles_expand_sz_vs_sz_and_nul() {
+        let raw = r"%SystemRoot%\System32\uninst.exe";
+        let wide = to_wide_null(raw);
+        let expanded = decode_reg_string_value(&wide, REG_EXPAND_SZ).expect("should decode");
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            assert_eq!(expanded, format!(r"{sys_root}\System32\uninst.exe"));
+        }
+
+        // REG_SZ must NOT expand environment placeholders
+        let literal = decode_reg_string_value(&wide, REG_SZ).expect("should decode");
+        assert_eq!(literal, raw);
+
+        // Embedded NUL truncates cleanly
+        let mut with_nul: Vec<u16> = "  hello  ".encode_utf16().collect();
+        with_nul.push(0);
+        with_nul.extend("garbage".encode_utf16());
+        assert_eq!(
+            decode_reg_string_value(&with_nul, REG_SZ).as_deref(),
+            Some("hello")
+        );
+
+        // Whitespace-only or unsupported reg_type returns None
+        let ws = to_wide_null("   \t ");
+        assert_eq!(decode_reg_string_value(&ws, REG_SZ), None);
+        assert_eq!(decode_reg_string_value(&wide, REG_DWORD), None);
+    }
+
+    #[test]
+    fn parse_uninstall_command_handles_quoted_unquoted_msiexec_and_malformed() {
+        // Quoted exe with spaces + args
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\Program Files\My App\uninst.exe" /S --quiet"#)
+                .expect("quoted exe with args");
+        assert_eq!(exe, r"C:\Program Files\My App\uninst.exe");
+        assert_eq!(args, vec!["/S", "--quiet"]);
+
+        // Quoted exe without args
+        let (exe, args) = parse_uninstall_command(r#"  "C:\Program Files\App\uninst.exe"  "#)
+            .expect("quoted exe only");
+        assert_eq!(exe, r"C:\Program Files\App\uninst.exe");
+        assert!(args.is_empty());
+
+        // Unquoted path with spaces + args
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Program Files\My App\uninst.exe /S")
+                .expect("unquoted exe with spaces");
+        assert_eq!(exe, r"C:\Program Files\My App\uninst.exe");
+        assert_eq!(args, vec!["/S"]);
+
+        // Unquoted .bat with spaces + hyphenated arg
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Program Files (x86)\Vendor\clean.bat -silent")
+                .expect("unquoted bat with spaces");
+        assert_eq!(exe, r"C:\Program Files (x86)\Vendor\clean.bat");
+        assert_eq!(args, vec!["-silent"]);
+
+        // Unquoted path with UTF-8 multi-byte chars and spaces
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Program Files\日本語\uninst.exe /S")
+                .expect("utf8 unquoted path");
+        assert_eq!(exe, r"C:\Program Files\日本語\uninst.exe");
+        assert_eq!(args, vec!["/S"]);
+
+        // msiexec variants (including unquoted .msi arg after msiexec!)
+        let (exe, args) =
+            parse_uninstall_command("msiexec.exe /I{12345678-ABCD-1234-ABCD-1234567890AB} /qn")
+                .expect("msiexec.exe");
+        assert_eq!(exe, "msiexec.exe");
+        assert_eq!(
+            args,
+            vec!["/I{12345678-ABCD-1234-ABCD-1234567890AB}", "/qn"]
+        );
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Windows\System32\msiexec /X {GUID} /qn")
+                .expect("full path msiexec without ext");
+        assert_eq!(exe, r"C:\Windows\System32\msiexec");
+        assert_eq!(args, vec!["/X", "{GUID}", "/qn"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Windows\System32\msiexec /i C:\My Folder\pkg.msi")
+                .expect("msiexec with .msi argument must not capture .msi as exe");
+        assert_eq!(exe, r"C:\Windows\System32\msiexec");
+        assert_eq!(args, vec!["/i", r"C:\My", r"Folder\pkg.msi"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r#"C:\Windows\System32\msiexec "C:\My Folder\pkg.msi" /qn"#)
+                .expect("msiexec with quoted .msi argument");
+        assert_eq!(exe, r"C:\Windows\System32\msiexec");
+        assert_eq!(args, vec![r"C:\My Folder\pkg.msi", "/qn"]);
+
+        // Embedded & escaped quotes in args (CommandLineToArgvW rules)
+        let (exe, args) = parse_uninstall_command(
+            r#""C:\App\uninst.exe" /DIR="C:\Program Files\My App" /MSG="say \"hi\"" /EMPTY="""#,
+        )
+        .expect("embedded and escaped quotes");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(
+            args,
+            vec![
+                r"/DIR=C:\Program Files\My App",
+                r#"/MSG=say "hi""#,
+                "/EMPTY="
+            ]
+        );
+
+        // Trailing backslash before closing quote
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\App\uninst.exe" /P="C:\Dir\\" /S"#)
+                .expect("escaped backslash before closing quote");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![r"/P=C:\Dir\", "/S"]);
+
+        // Malformed / empty / unclosed quote
+        assert_eq!(parse_uninstall_command(""), None);
+        assert_eq!(parse_uninstall_command("   \t\n "), None);
+        assert_eq!(parse_uninstall_command(r#""""#), None);
+        assert_eq!(parse_uninstall_command(r#""  " /S"#), None);
+        assert_eq!(parse_uninstall_command(r#""C:\Program Files\uninst.exe"#), None);
+    }
+
+    #[test]
+    fn format_install_date_normalizes_and_filters_invalid() {
+        assert_eq!(format_install_date("20240315").as_deref(), Some("2024-03-15"));
+        assert_eq!(
+            format_install_date(" 2024-03-15 ").as_deref(),
+            Some("2024-03-15")
+        );
+        assert_eq!(format_install_date(""), None);
+        assert_eq!(format_install_date("   "), None);
+        assert_eq!(format_install_date("00000000"), None);
+        assert_eq!(format_install_date("20241301"), None);
+        assert_eq!(format_install_date("19691231"), None);
+    }
+
+    #[test]
+    fn uninstall_program_rejects_malformed_and_missing_executables() {
+        let empty_err = uninstall_program("   ").unwrap_err();
+        assert!(empty_err.contains("Invalid or empty"), "got: {empty_err}");
+
+        let unclosed_err = uninstall_program(r#""C:\Program Files\uninst.exe"#).unwrap_err();
+        assert!(unclosed_err.contains("Invalid or empty"), "got: {unclosed_err}");
+
+        let missing_err = uninstall_program(
+            r#""C:\__nonexistent_uninstall_dir__\definitely_missing_uninstaller_xyz.exe" /S"#,
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.starts_with("Failed to launch uninstaller:"),
+            "got: {missing_err}"
+        );
+    }
+
+    #[test]
+    fn load_installed_programs_assigns_non_empty_unique_ids() {
+        let programs = load_installed_programs();
+        let mut ids = HashSet::with_capacity(programs.len());
+        for p in &programs {
+            assert!(!p.id.is_empty(), "program {} has empty id", p.name);
+            assert!(
+                p.id.contains(':'),
+                "program {} id `{}` missing source separator",
+                p.name,
+                p.id
+            );
+            assert!(
+                ids.insert(p.id.clone()),
+                "duplicate program id found: {}",
+                p.id
+            );
+        }
+    }
 }

@@ -1,13 +1,12 @@
 use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -19,23 +18,16 @@ use windows_sys::Win32::UI::Shell::{
     SHFILEOPSTRUCTW,
 };
 
+use crate::platform::win_util::{
+    filetime_to_u64, open_in_explorer as win_open_in_explorer, to_wide_null, wide_slice_to_string,
+};
+
 use super::model::{DriveInfo, ScanEvent, ScanProgress, StorageNode, StorageTree};
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn wide_slice_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    OsString::from_wide(&buf[..len])
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn filetime_to_unix_secs(low: u32, high: u32) -> i64 {
-    let ticks = ((high as u64) << 32) | (low as u64);
+fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
+    let ticks = filetime_to_u64(ft);
     (ticks / 10_000_000) as i64 - WINDOWS_TO_UNIX_EPOCH_SECS
 }
 
@@ -371,8 +363,7 @@ fn scan_single_dir(
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
             if !is_reparse {
-                let modified =
-                    filetime_to_unix_secs(data.ftLastWriteTime.dwLowDateTime, data.ftLastWriteTime.dwHighDateTime);
+                let modified = filetime_to_unix_secs(data.ftLastWriteTime);
 
                 if is_dir {
                     folder_cnt += 1;
@@ -484,15 +475,7 @@ pub fn delete_permanently(path: &Path, is_dir: bool) -> Result<(), String> {
 }
 
 pub fn open_in_explorer(path: &Path, is_dir: bool) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("explorer.exe");
-    if is_dir {
-        cmd.arg(path);
-    } else {
-        cmd.arg(format!("/select,{}", path.display()));
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open Explorer: {e}"))
+    win_open_in_explorer(path.to_string_lossy().as_ref(), !is_dir)
 }
 
 // Keep CloseHandle imported without unused warning if needed later
@@ -500,5 +483,30 @@ pub fn open_in_explorer(path: &Path, is_dir: bool) -> Result<(), String> {
 fn _unused_close(h: HANDLE) {
     unsafe {
         let _ = CloseHandle(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filetime_to_unix_secs_converts_epoch_and_known_timestamp() {
+        // 1970-01-01T00:00:00Z = 11_644_473_600s * 10_000_000 ticks/s = 116_444_736_000_000_000
+        let epoch_ticks: u64 = 116_444_736_000_000_000;
+        let epoch_ft = FILETIME {
+            dwLowDateTime: (epoch_ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (epoch_ticks >> 32) as u32,
+        };
+        assert_eq!(filetime_to_unix_secs(epoch_ft), 0);
+
+        // 2024-01-01T00:00:00Z = 1_704_067_200 unix secs
+        let unix_2024: u64 = 1_704_067_200;
+        let ticks_2024: u64 = (unix_2024 + WINDOWS_TO_UNIX_EPOCH_SECS as u64) * 10_000_000;
+        let ft_2024 = FILETIME {
+            dwLowDateTime: (ticks_2024 & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks_2024 >> 32) as u32,
+        };
+        assert_eq!(filetime_to_unix_secs(ft_2024), unix_2024 as i64);
     }
 }
