@@ -8,6 +8,11 @@ name = "rust-task-storage"
 path = "src/main.rs"
 test = false
 
+[[bin]]
+name = "rts-cli"
+path = "src/bin/rts-cli.rs"
+test = false
+
 [dependencies]
 blake3 = "1"
 eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "default_fonts"] }
