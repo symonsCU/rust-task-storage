@@ -63,6 +63,15 @@ fn is_launcher_exe(first: &str) -> bool {
         || base.eq_ignore_ascii_case("rundll32.exe")
 }
 
+fn starts_with_rooted_path(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || rest.starts_with(r"\\")
+}
+
 fn find_unquoted_exe_split(s: &str) -> Option<usize> {
     let mut prev_ws = false;
     let mut last_match = None;
@@ -71,6 +80,9 @@ fn find_unquoted_exe_split(s: &str) -> Option<usize> {
             break;
         }
         if prev_ws && (ch == '/' || ch == '-') {
+            break;
+        }
+        if prev_ws && last_match.is_some() && starts_with_rooted_path(&s[idx..]) {
             break;
         }
         for ext in KNOWN_EXE_EXTS {
@@ -85,6 +97,9 @@ fn find_unquoted_exe_split(s: &str) -> Option<usize> {
                         .next()
                         .is_some_and(char::is_whitespace);
                 if next_ok {
+                    if is_launcher_exe(&s[..end]) {
+                        return Some(end);
+                    }
                     last_match = Some(end);
                 }
             }
@@ -630,6 +645,37 @@ mod tests {
             .expect("doubled outer quotes");
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec!["/S"]);
+
+        // Unquoted executable followed by unquoted drive-rooted or UNC path argument
+        let (exe, args) =
+            parse_uninstall_command(r"C:\Program Files\App\uninst.exe C:\Other\helper.exe")
+                .expect("unquoted exe followed by unquoted exe arg");
+        assert_eq!(exe, r"C:\Program Files\App\uninst.exe");
+        assert_eq!(args, vec![r"C:\Other\helper.exe"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\My Tools\msiexec.exe C:\MyApp\setup.msi")
+                .expect("unquoted msiexec followed by unquoted msi arg");
+        assert_eq!(exe, r"C:\My Tools\msiexec.exe");
+        assert_eq!(args, vec![r"C:\MyApp\setup.msi"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\My Tools\msiexec.exe my folder\setup.msi")
+                .expect("unquoted msiexec followed by relative msi arg");
+        assert_eq!(exe, r"C:\My Tools\msiexec.exe");
+        assert_eq!(args, vec!["my", r"folder\setup.msi"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\My Tools\uninst.exe \\server\share\helper.exe")
+                .expect("unquoted exe followed by UNC exe arg");
+        assert_eq!(exe, r"C:\My Tools\uninst.exe");
+        assert_eq!(args, vec![r"\\server\share\helper.exe"]);
+
+        let (exe, args) =
+            parse_uninstall_command(r"C:\My Tools\uninst.exe D:/Other/helper.exe")
+                .expect("unquoted exe followed by forward-slash drive arg");
+        assert_eq!(exe, r"C:\My Tools\uninst.exe");
+        assert_eq!(args, vec!["D:/Other/helper.exe"]);
 
         assert_eq!(parse_uninstall_command(r#""""""#), None);
     }
