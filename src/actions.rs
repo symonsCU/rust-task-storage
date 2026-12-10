@@ -482,10 +482,8 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
                     root_failure = Some(ActionOutcome::RequiresAdmin(msg));
                 }
             }
-            err @ (ActionOutcome::Error(_) | ActionOutcome::PidMismatch(_)) => {
-                if idx == 0 {
-                    root_failure = Some(err);
-                }
+            err @ (ActionOutcome::Error(_) | ActionOutcome::PidMismatch(_)) if idx == 0 => {
+                root_failure = Some(err);
             }
             _ => {}
         }

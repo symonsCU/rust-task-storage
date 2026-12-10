@@ -553,7 +553,7 @@ mod tests {
         let child1 = dummy_proc(201, 200, 1100, "helper1.exe");
         let child2 = dummy_proc(202, 200, 1200, "helper2.exe");
 
-        let g_single = build_process_groups(&[root.clone()]);
+        let g_single = build_process_groups(std::slice::from_ref(&root));
         assert_eq!(g_single.len(), 1);
 
         let g_pair = build_process_groups(&[root.clone(), child1.clone()]);

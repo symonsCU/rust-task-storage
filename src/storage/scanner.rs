@@ -1281,6 +1281,12 @@ mod tests {
         }
 
         let tree = completed.expect("expected ScanEvent::Completed");
+        for _ in 0..100 {
+            if repainted.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(repainted.load(Ordering::Relaxed));
         assert_eq!(tree.nodes[0].size, 1000);
         assert_eq!(tree.nodes[0].files, 5);
@@ -1341,6 +1347,12 @@ mod tests {
                 );
             }
             _ => panic!("expected ScanEvent::Error, got unexpected event (is_dir=false)"),
+        }
+        for _ in 0..100 {
+            if repainted.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(repainted.load(Ordering::Relaxed));
 
@@ -1544,6 +1556,12 @@ mod tests {
                 assert!(!drives.is_empty(), "expected at least one Windows drive");
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+        for _ in 0..100 {
+            if repainted.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(repainted.load(Ordering::Relaxed));
 
