@@ -292,11 +292,11 @@ pub enum ScanEvent {
 
 #[derive(Clone, Debug)]
 pub struct InstalledProgram {
-    pub id: usize,
+    pub id: String,
     pub name: String,
     pub publisher: String,
     pub version: String,
-    pub install_date: String,
+    pub install_date: Option<String>,
     pub estimated_size_kb: u64,
     pub install_location: String,
     pub uninstall_cmd: String,
