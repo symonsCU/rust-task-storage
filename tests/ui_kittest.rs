@@ -122,3 +122,65 @@ fn theme_and_icons_render_with_accessible_labels() {
     harness.run();
     assert!(harness.query_by_label("Check Locks").is_some());
 }
+
+#[test]
+fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
+    use rust_task_storage::storage::model::{FileLockOwner, ScanSource};
+    use rust_task_storage::ui::storage::StorageUiAction;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut tree = sample_tree();
+    tree.scan_source = ScanSource::NtfsMft;
+
+    let mut ctrl = StorageTabController::new();
+    ctrl.state.tree = Some(tree);
+    ctrl.state.expanded.insert(0);
+    ctrl.state.selected_node = Some(1);
+    ctrl.show_lock_results_for_test(
+        r"C:\Sample\archive.zip",
+        vec![FileLockOwner {
+            pid: 4242,
+            app_name: "sqlite3.exe".into(),
+            service_short_name: String::new(),
+            process_type: "Console App".into(),
+            restartable: false,
+            locked_path: r"C:\Sample\archive.zip".into(),
+        }],
+    );
+
+    let last_action = Rc::new(Cell::new(StorageUiAction::None));
+    let action_sink = Rc::clone(&last_action);
+    let mut elevated = false;
+
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1180.0, 760.0))
+            .build_ui(move |ui| {
+                let act = ctrl.render_tab(ui, elevated);
+                if act != StorageUiAction::None {
+                    action_sink.set(act);
+                }
+            });
+
+        harness.run();
+        assert!(harness.query_by_label("Scan with MFT (Admin)").is_some());
+        assert!(harness.query_by_label("File Lock Inspector").is_some());
+        assert!(harness.query_by_label("Jump to Performance").is_some());
+
+        harness.get_by_label("Jump to Performance").click();
+        harness.run();
+        assert_eq!(last_action.get(), StorageUiAction::JumpToProcessPid(4242));
+    }
+
+    elevated = true;
+    let mut ctrl2 = StorageTabController::new();
+    ctrl2.state.tree = Some(sample_tree());
+    let mut harness2 = Harness::builder()
+        .with_size(eframe::egui::vec2(1180.0, 760.0))
+        .build_ui(move |ui| {
+            let _ = ctrl2.render_tab(ui, elevated);
+        });
+    harness2.run();
+    assert!(harness2.query_by_label("Scan with MFT (Admin)").is_none());
+}
