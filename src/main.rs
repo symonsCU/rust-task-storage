@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ui;
+use rust_task_storage::ui;
 
 use std::ptr::null_mut;
 
