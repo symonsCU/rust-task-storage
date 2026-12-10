@@ -1,7 +1,9 @@
 pub mod cards;
+pub mod icons;
 pub mod modals;
 pub mod storage;
 pub mod table;
+pub mod theme;
 pub mod treemap;
 
 use std::collections::HashMap;
@@ -14,11 +16,17 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 
-use rust_task_storage::model::{
-    ActionOutcome, ActionToast, AppState, CulpritFilter, ProcessEntry, ProcessGroup, ProcessKey,
-    PulseSeverity, SamplerCmd, TelemetrySnapshot,
+use crate::model::{
+    ActionOutcome, ActionToast, AppState, CulpritFilter, GroupMode, ProcessEntry, ProcessGroup,
+    ProcessKey, PulseSeverity, SamplerCmd, TelemetrySnapshot, ViewMode,
 };
-use rust_task_storage::telemetry::{start_sampler, SamplerHandle};
+use crate::telemetry::{start_sampler, SamplerHandle};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiNavigation {
+    None,
+    JumpToProcessPid(u32),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppTab {
@@ -60,6 +68,35 @@ impl PerfMonApp {
             search_has_focus: false,
             last_sent_selected: None,
             was_frozen: false,
+        }
+    }
+
+    pub fn jump_to_pid(&mut self, pid: u32, now: Instant) {
+        self.active_tab = AppTab::Performance;
+        self.state.view_mode = ViewMode::AllProcesses;
+        self.state.group_mode = GroupMode::Flat;
+        self.state.filter = CulpritFilter::All;
+        self.state.search_query.clear();
+
+        if let Some(found) = self
+            .state
+            .processes
+            .iter()
+            .find(|(k, p)| k.pid == pid && p.alive)
+            .map(|(k, _)| *k)
+        {
+            self.state.selected = Some(found);
+            self.state.freeze.modal_or_select_until = Some(now + Duration::from_secs(6));
+            table::rebuild_display_order(&mut self.state);
+        } else {
+            table::rebuild_display_order(&mut self.state);
+            self.state.toast = Some(ActionToast {
+                message: format!("Process PID {pid} is no longer running or not yet sampled."),
+                is_error: false,
+                is_warning: true,
+                show_admin_btn: false,
+                expires_at: now + Duration::from_secs(5),
+            });
         }
     }
 
@@ -250,39 +287,56 @@ impl eframe::App for PerfMonApp {
             }
         }
 
-        // Top App Tab Bar
+        // Top App Tab Bar (Win11 Dark Graphite with active underline)
         egui::Panel::top("app_tabs")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(14, 16, 21))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(36, 41, 52)))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                    .fill(theme::BG_BASE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.active_tab == AppTab::Performance,
-                            RichText::new("Performance Monitor").strong(),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = AppTab::Performance;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.active_tab == AppTab::Storage,
-                            RichText::new("Storage Management").strong(),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = AppTab::Storage;
+                    for (tab, label) in [
+                        (AppTab::Performance, "Performance Monitor"),
+                        (AppTab::Storage, "Storage Management"),
+                    ] {
+                        let active = self.active_tab == tab;
+                        let text_color = if active {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(label).strong().color(text_color))
+                                .frame(false),
+                        );
+                        if active {
+                            let y = resp.rect.bottom() + 2.0;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(resp.rect.left() + 2.0, y),
+                                    egui::pos2(resp.rect.right() - 2.0, y),
+                                ],
+                                egui::Stroke::new(2.0, theme::ACCENT_BLUE),
+                            );
+                        }
+                        if resp.clicked() {
+                            self.active_tab = tab;
+                        }
+                        ui.add_space(10.0);
                     }
                 });
             });
 
         if self.active_tab == AppTab::Storage {
-            self.storage.render(ui);
+            match self.storage.render_tab(ui, self.state.is_elevated) {
+                storage::StorageUiAction::None => {}
+                storage::StorageUiAction::JumpToProcessPid(pid) => self.jump_to_pid(pid, now),
+                storage::StorageUiAction::RequestAdminElevation => {
+                    let _ = self.sampler.cmd_tx.send(SamplerCmd::RestartAsAdmin(self.hwnd));
+                }
+            }
             return;
         }
 
@@ -528,11 +582,15 @@ fn configure_fonts_and_style(ctx: &egui::Context) {
             fam.insert(0, "consolas".to_owned());
         }
     }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeicons.ttf") {
+        fonts.font_data.insert(
+            "fluent_icons".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.push("fluent_icons".to_owned());
+        }
+    }
     ctx.set_fonts(fonts);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(24, 27, 34);
-    visuals.panel_fill = Color32::from_rgb(18, 20, 25);
-    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-    ctx.set_visuals(visuals);
+    theme::apply_theme(ctx);
 }
