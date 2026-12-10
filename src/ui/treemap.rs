@@ -1,5 +1,5 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use rust_task_storage::storage::model::{ext_color_and_desc, StorageTree};
+use crate::storage::model::{ext_color_and_desc, StorageTree};
 
 #[derive(Clone, Debug)]
 pub struct TreemapLeaf {
@@ -208,6 +208,11 @@ fn layout_row(row: &[(usize, f64)], bounds: Rect, out: &mut Vec<(usize, Rect)>) 
 pub enum TreemapAction {
     Select(usize),
     DrillDown(usize),
+    CheckLocks(usize),
+    OpenFolder(usize),
+    CopyPath(usize),
+    Recycle(usize),
+    PermanentDelete(usize),
 }
 
 pub fn render_treemap(
@@ -322,8 +327,52 @@ pub fn render_treemap(
 
             if response.double_clicked() && node.is_dir {
                 action = Some(TreemapAction::DrillDown(leaf.node_id));
-            } else if response.clicked() {
+            } else if response.clicked() || response.secondary_clicked() {
                 action = Some(TreemapAction::Select(leaf.node_id));
+            }
+        }
+    }
+
+    if let Some(sel) = selected_node {
+        if let Some(node) = tree.nodes.get(sel) {
+            if !node.removed {
+                response.context_menu(|ui| {
+                    ui.label(egui::RichText::new(&node.name).strong());
+                    ui.separator();
+                    if node.is_dir && ui.button("Drill Down in Treemap").clicked() {
+                        action = Some(TreemapAction::DrillDown(sel));
+                        ui.close();
+                    }
+                    if ui.button("Check File Locks").clicked() {
+                        action = Some(TreemapAction::CheckLocks(sel));
+                        ui.close();
+                    }
+                    if ui.button("Open in Explorer").clicked() {
+                        action = Some(TreemapAction::OpenFolder(sel));
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        action = Some(TreemapAction::CopyPath(sel));
+                        ui.close();
+                    }
+                    if sel != 0 {
+                        ui.separator();
+                        if ui.button("Move to Recycle Bin...").clicked() {
+                            action = Some(TreemapAction::Recycle(sel));
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("Delete Permanently...")
+                                    .color(crate::ui::theme::STATUS_ERR),
+                            )
+                            .clicked()
+                        {
+                            action = Some(TreemapAction::PermanentDelete(sel));
+                            ui.close();
+                        }
+                    }
+                });
             }
         }
     }

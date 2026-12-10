@@ -1,19 +1,28 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use rust_task_storage::storage::model::{
-    ProgramEvent, ScanEvent, StorageConfirmAction, StorageConfirmModal, StorageState,
-    StorageSubView,
+use crate::storage::model::{
+    FileLockOwner, ProgramEvent, ScanEvent, ScanSource, StorageConfirmAction, StorageConfirmModal,
+    StorageState, StorageSubView, StorageWorkerEvent,
 };
-use rust_task_storage::storage::{programs, scanner};
+use crate::storage::{locks, programs, scanner};
 
 use super::cards::format_bytes;
+use super::icons::{draw_icon, paint_small_icon, UiIcon};
+use super::theme;
 use super::treemap::{render_treemap, TreemapAction, TreemapCache};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageUiAction {
+    None,
+    JumpToProcessPid(u32),
+    RequestAdminElevation,
+}
 
 pub struct StorageTabController {
     pub state: StorageState,
@@ -21,17 +30,26 @@ pub struct StorageTabController {
     scan_rx: Receiver<ScanEvent>,
     prog_tx: Sender<ProgramEvent>,
     prog_rx: Receiver<ProgramEvent>,
+    worker_tx: Sender<StorageWorkerEvent>,
+    worker_rx: Receiver<StorageWorkerEvent>,
     treemap_cache: Option<TreemapCache>,
     tree_gen: u64,
     visible_rows: Vec<(usize, usize)>,
     rows_dirty: bool,
     last_search: String,
+    drives_requested: bool,
+    split_ratio: f32,
+    lock_target: Option<String>,
+    lock_checking: bool,
+    lock_results: Option<Result<Vec<FileLockOwner>, String>>,
+    pending_action: StorageUiAction,
 }
 
 impl StorageTabController {
     pub fn new() -> Self {
         let (scan_tx, scan_rx) = mpsc::channel();
         let (prog_tx, prog_rx) = mpsc::channel();
+        let (worker_tx, worker_rx) = mpsc::channel();
         let drives = scanner::enumerate_drives();
         let selected_path = drives
             .first()
@@ -48,15 +66,23 @@ impl StorageTabController {
             scan_rx,
             prog_tx,
             prog_rx,
+            worker_tx,
+            worker_rx,
             treemap_cache: None,
             tree_gen: 0,
             visible_rows: Vec::new(),
             rows_dirty: true,
             last_search: String::new(),
+            drives_requested: true,
+            split_ratio: 0.54,
+            lock_target: None,
+            lock_checking: false,
+            lock_results: None,
+            pending_action: StorageUiAction::None,
         }
     }
 
-    pub fn poll_events(&mut self) {
+    pub fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.scan_rx.try_recv() {
             match ev {
                 ScanEvent::Progress(p) => {
@@ -108,6 +134,75 @@ impl StorageTabController {
                 },
             }
         }
+
+        while let Ok(ev) = self.worker_rx.try_recv() {
+            match ev {
+                StorageWorkerEvent::DrivesLoaded(drives) => {
+                    if !drives.is_empty()
+                        && !drives
+                            .iter()
+                            .any(|d| d.root.eq_ignore_ascii_case(&self.state.selected_path))
+                    {
+                        self.state.selected_path = drives[0].root.clone();
+                    }
+                    self.state.drives = drives;
+                }
+                StorageWorkerEvent::DeleteCompleted {
+                    tree_gen,
+                    node_id,
+                    permanent,
+                    result,
+                } => match result {
+                    Ok(msg) => {
+                        if tree_gen == self.tree_gen {
+                            if let Some(tree) = &mut self.state.tree {
+                                if let Some(parent) = tree.nodes.get(node_id).and_then(|n| n.parent)
+                                {
+                                    tree.remove_node(node_id);
+                                    self.state.selected_node = Some(parent);
+                                    self.tree_gen = self.tree_gen.wrapping_add(1);
+                                    self.rows_dirty = true;
+                                }
+                            }
+                        }
+                        self.state.status_message = Some((msg, false));
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some((err, true));
+                        // Automatically probe file locks on delete failure to show blocking PIDs.
+                        if tree_gen == self.tree_gen {
+                            if let Some(tree) = &self.state.tree {
+                                let path = tree.full_path(node_id);
+                                if !permanent || path.exists() {
+                                    self.trigger_lock_check(path, ctx);
+                                }
+                            }
+                        }
+                    }
+                },
+                StorageWorkerEvent::LocksChecked { target, result } => {
+                    self.lock_checking = false;
+                    self.lock_target = Some(target);
+                    self.lock_results = Some(result);
+                }
+            }
+        }
+    }
+
+    fn trigger_lock_check(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.lock_checking = true;
+        self.lock_target = Some(path.to_string_lossy().into_owned());
+        self.lock_results = None;
+        let ctx_clone = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
+        locks::spawn_check_locks(path, self.worker_tx.clone(), Some(repaint));
+    }
+
+    fn refresh_drives_async(&mut self, ctx: &egui::Context) {
+        self.drives_requested = true;
+        let ctx_clone = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
+        scanner::spawn_enumerate_drives(self.worker_tx.clone(), Some(repaint));
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -121,6 +216,8 @@ impl StorageTabController {
         self.state.scan_cancel = Some(Arc::clone(&cancel));
         self.state.scanning = true;
         self.state.status_message = None;
+        self.lock_target = None;
+        self.lock_results = None;
         let ctx_clone = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
         scanner::spawn_scan(
@@ -185,9 +282,19 @@ impl StorageTabController {
         }
     }
 
+    /// Backwards-compatible render entrypoint used by existing kittests.
     pub fn render(&mut self, ui: &mut egui::Ui) {
+        let _ = self.render_tab(ui, false);
+    }
+
+    pub fn render_tab(&mut self, ui: &mut egui::Ui, is_elevated: bool) -> StorageUiAction {
         let ctx = ui.ctx().clone();
-        self.poll_events();
+        self.pending_action = StorageUiAction::None;
+        self.poll_events(&ctx);
+
+        if !self.drives_requested {
+            self.refresh_drives_async(&ctx);
+        }
 
         if self.state.sub_view == StorageSubView::InstalledPrograms {
             self.ensure_programs_loaded(&ctx);
@@ -197,16 +304,17 @@ impl StorageTabController {
         egui::Panel::bottom("storage_status_bar")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(22, 25, 32))
+                    .fill(theme::BG_HEADER)
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some((msg, is_err)) = &self.state.status_message {
                         let color = if *is_err {
-                            Color32::from_rgb(248, 113, 113)
+                            theme::STATUS_ERR
                         } else {
-                            Color32::from_rgb(74, 222, 128)
+                            theme::STATUS_OK
                         };
                         ui.label(RichText::new(msg).small().color(color));
                         ui.separator();
@@ -222,14 +330,15 @@ impl StorageTabController {
                                     path.display()
                                 ))
                                 .small()
-                                .color(Color32::from_rgb(180, 190, 205)),
+                                .monospace()
+                                .color(theme::TEXT_SECONDARY),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("Select a drive or folder and click Scan.")
                                 .small()
-                                .color(Color32::from_rgb(148, 163, 184)),
+                                .color(theme::TEXT_MUTED),
                         );
                     }
                 });
@@ -238,18 +347,18 @@ impl StorageTabController {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(18, 20, 25))
+                    .fill(theme::BG_BASE)
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                self.render_top_bar(ui, &ctx);
+                self.render_top_bar(ui, &ctx, is_elevated);
                 ui.add_space(6.0);
                 self.render_subview_bar(ui, &ctx);
                 ui.add_space(6.0);
 
                 match self.state.sub_view {
                     StorageSubView::TreeView | StorageSubView::FileView => {
-                        self.render_analyzer_views(ui);
+                        self.render_analyzer_views(ui, &ctx);
                     }
                     StorageSubView::InstalledPrograms => {
                         self.render_programs_view(ui, &ctx);
@@ -258,121 +367,180 @@ impl StorageTabController {
             });
 
         self.render_confirm_modal(&ctx);
+        self.pending_action
     }
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::Frame::NONE
-            .fill(Color32::from_rgb(24, 28, 36))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(45, 52, 66)))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Select:").strong());
-                    let current_label = self
-                        .state
-                        .drives
-                        .iter()
-                        .find(|d| d.root.eq_ignore_ascii_case(&self.state.selected_path))
-                        .map(|d| d.display_name())
-                        .unwrap_or_else(|| self.state.selected_path.clone());
+    fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_elevated: bool) {
+        theme::panel_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                draw_icon(ui, UiIcon::Drive, theme::TEXT_SECONDARY, 14.0);
 
-                    egui::ComboBox::from_id_salt("drive_selector")
-                        .selected_text(current_label)
-                        .width(210.0)
-                        .show_ui(ui, |ui| {
-                            for d in &self.state.drives {
-                                let selected =
-                                    d.root.eq_ignore_ascii_case(&self.state.selected_path);
-                                if ui.selectable_label(selected, d.display_name()).clicked() {
-                                    self.state.selected_path = d.root.clone();
-                                }
+                let current_label = self
+                    .state
+                    .drives
+                    .iter()
+                    .find(|d| d.root.eq_ignore_ascii_case(&self.state.selected_path))
+                    .map(|d| d.display_name())
+                    .unwrap_or_else(|| self.state.selected_path.clone());
+
+                egui::ComboBox::from_label("Drive")
+                    .selected_text(current_label)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for d in &self.state.drives {
+                            let selected = d.root.eq_ignore_ascii_case(&self.state.selected_path);
+                            if ui.selectable_label(selected, d.display_name()).clicked() {
+                                self.state.selected_path = d.root.clone();
                             }
-                        });
+                        }
+                    });
 
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.state.selected_path)
-                            .desired_width(180.0)
-                            .hint_text(r"C:\ or folder path"),
-                    );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.selected_path)
+                        .desired_width(180.0)
+                        .hint_text(r"C:\ or folder path"),
+                );
 
-                    let scan_btn_text = if self.state.scanning { "Stop" } else { "Scan" };
-                    if ui
-                        .button(RichText::new(scan_btn_text).strong())
-                        .clicked()
-                    {
-                        self.start_scan(ctx);
-                    }
+                let scan_btn_text = if self.state.scanning { "Stop" } else { "Scan" };
+                if ui.button(RichText::new(scan_btn_text).strong()).clicked() {
+                    self.start_scan(ctx);
+                }
 
-                    if ui.small_button("Refresh Drives").clicked() {
-                        self.state.drives = scanner::enumerate_drives();
-                    }
-
-                    ui.separator();
-
-                    // Drive Space Summary (like WizTree top center)
-                    if let Some(drive) = self
-                        .state
-                        .drives
-                        .iter()
-                        .find(|d| self.state.selected_path.to_ascii_uppercase().starts_with(&d.root.to_ascii_uppercase()))
-                    {
-                        let used = drive.used_bytes();
-                        let used_pct = if drive.total_bytes > 0 {
-                            used as f32 / drive.total_bytes as f32 * 100.0
-                        } else {
-                            0.0
-                        };
-                        let free_pct = 100.0 - used_pct;
-                        ui.label(
-                            RichText::new(format!(
-                                "Total: {}  |  Used: {} ({used_pct:.1}%)  |  Free: {} ({free_pct:.1}%)",
-                                format_bytes(drive.total_bytes),
-                                format_bytes(used),
-                                format_bytes(drive.free_bytes),
-                            ))
-                            .small()
-                            .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                    }
-                });
-
-                if self.state.scanning {
-                    ui.add_space(4.0);
-                    if let Some(p) = &self.state.scan_progress {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(format!(
-                                    "Scanning... {} files, {} folders ({}) — {:.1}s",
-                                    p.files_scanned,
-                                    p.folders_scanned,
-                                    format_bytes(p.bytes_scanned),
-                                    p.elapsed.as_secs_f32()
-                                ))
+                if !is_elevated
+                    && ui
+                        .button(
+                            RichText::new("Scan with MFT (Admin)")
                                 .small()
-                                .color(Color32::from_rgb(96, 165, 250)),
-                            );
-                        });
-                    }
-                } else if let Some(tree) = &self.state.tree {
-                    ui.add_space(3.0);
+                                .color(theme::ACCENT_BLUE),
+                        )
+                        .on_hover_text("Relaunch elevated to unlock raw NTFS $MFT volume scanning")
+                        .clicked()
+                {
+                    self.pending_action = StorageUiAction::RequestAdminElevation;
+                }
+
+                if ui.small_button("Refresh Drives").clicked() {
+                    self.refresh_drives_async(ctx);
+                }
+
+                ui.separator();
+
+                if let Some(drive) = self.state.drives.iter().find(|d| {
+                    self.state
+                        .selected_path
+                        .to_ascii_uppercase()
+                        .starts_with(&d.root.to_ascii_uppercase())
+                }) {
+                    let used = drive.used_bytes();
+                    let used_pct = if drive.total_bytes > 0 {
+                        used as f32 / drive.total_bytes as f32 * 100.0
+                    } else {
+                        0.0
+                    };
+                    let free_pct = 100.0 - used_pct;
                     ui.label(
                         RichText::new(format!(
-                            "Scan complete in {:.2} seconds — {} ({} files)",
-                            tree.scan_duration.as_secs_f32(),
-                            format_bytes(tree.nodes.first().map(|n| n.size).unwrap_or(0)),
-                            tree.nodes.first().map(|n| n.files).unwrap_or(0),
+                            "Total: {}  |  Used: {} ({used_pct:.1}%)  |  Free: {} ({free_pct:.1}%)",
+                            format_bytes(drive.total_bytes),
+                            format_bytes(used),
+                            format_bytes(drive.free_bytes),
                         ))
                         .small()
-                        .color(Color32::from_rgb(74, 222, 128)),
+                        .monospace()
+                        .color(theme::TEXT_SECONDARY),
                     );
                 }
             });
+
+            if self.state.scanning {
+                ui.add_space(4.0);
+                if let Some(p) = &self.state.scan_progress {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "Scanning... {} files, {} folders ({}) — {:.1}s",
+                                p.files_scanned,
+                                p.folders_scanned,
+                                format_bytes(p.bytes_scanned),
+                                p.elapsed.as_secs_f32()
+                            ))
+                            .small()
+                            .monospace()
+                            .color(theme::ACCENT_BLUE),
+                        );
+                    });
+                }
+            } else if let Some(tree) = &self.state.tree {
+                let src_label = match tree.scan_source {
+                    ScanSource::NtfsMft => "NTFS $MFT",
+                    ScanSource::DirectoryWalk => "Win32 Walk",
+                };
+                let duration_secs = tree.scan_duration.as_secs_f32();
+                let root_size = tree.nodes.first().map(|n| n.size).unwrap_or(0);
+                let root_files = tree.nodes.first().map(|n| n.files).unwrap_or(0);
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Scan complete in {duration_secs:.2}s ({src_label}) — {} ({root_files} files)",
+                            format_bytes(root_size),
+                        ))
+                        .small()
+                        .monospace()
+                        .color(theme::STATUS_OK),
+                    );
+                    ui.separator();
+                    self.render_breadcrumbs(ui);
+                });
+            }
+        });
+    }
+
+    fn render_breadcrumbs(&mut self, ui: &mut egui::Ui) {
+        let Some(tree) = &self.state.tree else {
+            return;
+        };
+        let mut chain = Vec::new();
+        let mut cur = Some(self.state.treemap_root);
+        while let Some(nid) = cur {
+            if let Some(n) = tree.nodes.get(nid) {
+                chain.push((nid, n.name.clone()));
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+
+        let mut clicked_seg: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (idx, (nid, label)) in chain.iter().enumerate() {
+                if idx > 0 {
+                    ui.label(RichText::new(">").small().color(theme::TEXT_MUTED));
+                }
+                let is_last = idx + 1 == chain.len();
+                let txt = RichText::new(label).small().color(if is_last {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::ACCENT_BLUE
+                });
+                if ui.add(egui::Button::new(txt).frame(false)).clicked() {
+                    clicked_seg = Some(*nid);
+                }
+            }
+        });
+
+        if let Some(nid) = clicked_seg {
+            self.state.treemap_root = nid;
+            self.state.selected_node = Some(nid);
+            self.state.expanded.insert(nid);
+            self.rows_dirty = true;
+        }
     }
 
     fn render_subview_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (view, label) in [
                 (StorageSubView::TreeView, "Tree View"),
                 (StorageSubView::FileView, "File View"),
@@ -390,7 +558,7 @@ impl StorageTabController {
             }
 
             ui.separator();
-            ui.label("Filter:");
+            draw_icon(ui, UiIcon::Search, theme::TEXT_MUTED, 13.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.state.search_query)
                     .desired_width(190.0)
@@ -401,67 +569,81 @@ impl StorageTabController {
             }
 
             if self.state.sub_view != StorageSubView::InstalledPrograms {
-                if let (Some(tree), Some(sel)) = (&self.state.tree, self.state.selected_node) {
-                    if let Some(node) = tree.nodes.get(sel) {
-                        if !node.removed {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if sel != 0
-                                    && ui
-                                        .button(
-                                            RichText::new("Delete Permanently")
-                                                .color(Color32::from_rgb(248, 113, 113)),
-                                        )
-                                        .clicked()
-                                {
-                                    let path = tree.full_path(sel);
-                                    self.state.confirm = Some(StorageConfirmModal {
-                                        action: StorageConfirmAction::PermanentDeleteNode(sel),
-                                        title: "Permanently Delete Item?".into(),
-                                        target_label: node.name.clone(),
-                                        detail: format!(
-                                            "{} ({})",
-                                            path.display(),
-                                            format_bytes(node.size)
-                                        ),
-                                        is_critical_path: scanner::is_critical_windows_path(&path),
-                                    });
-                                }
-
-                                if sel != 0 && ui.button("Move to Recycle Bin").clicked() {
-                                    let path = tree.full_path(sel);
-                                    self.state.confirm = Some(StorageConfirmModal {
-                                        action: StorageConfirmAction::RecycleNode(sel),
-                                        title: "Move to Recycle Bin?".into(),
-                                        target_label: node.name.clone(),
-                                        detail: format!(
-                                            "{} ({})",
-                                            path.display(),
-                                            format_bytes(node.size)
-                                        ),
-                                        is_critical_path: scanner::is_critical_windows_path(&path),
-                                    });
-                                }
-
-                                if ui.button("Open Folder").clicked() {
-                                    let path = tree.full_path(sel);
-                                    if let Err(e) = scanner::open_in_explorer(&path, node.is_dir) {
-                                        self.state.status_message = Some((e, true));
-                                    }
-                                }
-                            });
+                let sel_info = self
+                    .state
+                    .tree
+                    .as_ref()
+                    .zip(self.state.selected_node)
+                    .and_then(|(tree, sel)| {
+                        let node = tree.nodes.get(sel)?;
+                        if node.removed {
+                            None
+                        } else {
+                            Some((sel, node.name.clone(), tree.full_path(sel), node.size, node.is_dir))
                         }
-                    }
+                    });
+                if let Some((sel, name, path, size, is_dir)) = sel_info {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if sel != 0
+                            && ui
+                                .button(
+                                    RichText::new("Delete Permanently").color(theme::STATUS_ERR),
+                                )
+                                .clicked()
+                        {
+                            self.queue_confirm_delete(sel, &name, &path, size, true);
+                        }
+
+                        if sel != 0 && ui.button("Move to Recycle Bin").clicked() {
+                            self.queue_confirm_delete(sel, &name, &path, size, false);
+                        }
+
+                        if ui.button("Open Folder").clicked() {
+                            if let Err(e) = scanner::open_in_explorer(&path, is_dir) {
+                                self.state.status_message = Some((e, true));
+                            }
+                        }
+
+                        if ui.button("Check Locks").clicked() {
+                            self.trigger_lock_check(path.clone(), ctx);
+                        }
+                    });
                 }
             }
         });
     }
 
-    fn render_analyzer_views(&mut self, ui: &mut egui::Ui) {
+    fn queue_confirm_delete(
+        &mut self,
+        nid: usize,
+        name: &str,
+        path: &Path,
+        size: u64,
+        permanent: bool,
+    ) {
+        self.state.confirm = Some(StorageConfirmModal {
+            action: if permanent {
+                StorageConfirmAction::PermanentDeleteNode(nid)
+            } else {
+                StorageConfirmAction::RecycleNode(nid)
+            },
+            title: if permanent {
+                "Permanently Delete Item?".into()
+            } else {
+                "Move to Recycle Bin?".into()
+            },
+            target_label: name.to_string(),
+            detail: format!("{} ({})", path.display(), format_bytes(size)),
+            is_critical_path: scanner::is_critical_windows_path(path),
+        });
+    }
+
+    fn render_analyzer_views(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.state.tree.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new("Choose a drive or folder above and click Scan to analyze disk usage.")
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(theme::TEXT_MUTED),
                 );
             });
             return;
@@ -470,7 +652,7 @@ impl StorageTabController {
         self.rebuild_visible_rows();
 
         let total_avail_h = ui.available_height();
-        let top_h = (total_avail_h * 0.56).max(180.0);
+        let top_h = (total_avail_h * self.split_ratio).clamp(150.0, (total_avail_h - 140.0).max(150.0));
 
         // Top Split: Left (Tree/File Table) + Right (Extension Legend)
         ui.allocate_ui_with_layout(
@@ -486,9 +668,9 @@ impl StorageTabController {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         if self.state.sub_view == StorageSubView::TreeView {
-                            self.render_tree_table(ui);
+                            self.render_tree_table(ui, ctx);
                         } else {
-                            self.render_file_table(ui);
+                            self.render_file_table(ui, ctx);
                         }
                     },
                 );
@@ -505,9 +687,68 @@ impl StorageTabController {
             },
         );
 
-        ui.add_space(6.0);
+        // Draggable Splitter
+        let (sep_rect, sep_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 8.0),
+            Sense::drag(),
+        );
+        let hovered_sep = sep_resp.hovered() || sep_resp.dragged();
+        let line_color = if hovered_sep {
+            theme::ACCENT_BLUE
+        } else {
+            theme::BORDER_HAIRLINE
+        };
+        ui.painter().line_segment(
+            [
+                egui::pos2(sep_rect.left(), sep_rect.center().y),
+                egui::pos2(sep_rect.right(), sep_rect.center().y),
+            ],
+            Stroke::new(if hovered_sep { 2.0 } else { 1.0 }, line_color),
+        );
+        if hovered_sep {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if sep_resp.dragged() && total_avail_h > 1.0 {
+            let delta = sep_resp.drag_delta().y / total_avail_h;
+            self.split_ratio = (self.split_ratio + delta).clamp(0.25, 0.80);
+        }
 
-        // Bottom: Breadcrumb + Interactive Cushion Treemap
+        // Bottom Split: Interactive Cushion Treemap (+ Lock Inspector when active)
+        let show_locks = self.lock_checking || self.lock_target.is_some();
+        let bottom_w = ui.available_width();
+        let bottom_h = ui.available_height().max(120.0);
+
+        if show_locks {
+            ui.allocate_ui_with_layout(
+                egui::vec2(bottom_w, bottom_h),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                    let map_w = (bottom_w * 0.68).max(260.0);
+                    let lock_w = (bottom_w - map_w - 8.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(map_w, bottom_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.render_treemap_section(ui, ctx),
+                    );
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(lock_w, bottom_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.render_lock_inspector_pane(ui),
+                    );
+                },
+            );
+        } else {
+            self.render_treemap_section(ui, ctx);
+        }
+    }
+
+    fn render_treemap_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut pending_confirm: Option<(usize, String, PathBuf, u64, bool)> = None;
+        let mut pending_lock: Option<PathBuf> = None;
+        let mut pending_open: Option<(PathBuf, bool)> = None;
+        let mut pending_copy: Option<String> = None;
+
         if let Some(tree) = &self.state.tree {
             ui.horizontal(|ui| {
                 let can_up = tree
@@ -515,10 +756,7 @@ impl StorageTabController {
                     .get(self.state.treemap_root)
                     .and_then(|n| n.parent)
                     .is_some();
-                if ui
-                    .add_enabled(can_up, egui::Button::new("Up"))
-                    .clicked()
-                {
+                if ui.add_enabled(can_up, egui::Button::new("Up")).clicked() {
                     if let Some(p) = tree
                         .nodes
                         .get(self.state.treemap_root)
@@ -531,9 +769,10 @@ impl StorageTabController {
                 ui.label(
                     RichText::new(format!("Treemap: {}", root_path.display()))
                         .small()
-                        .color(Color32::from_rgb(160, 170, 185)),
+                        .color(theme::TEXT_SECONDARY),
                 );
-                if self.state.selected_ext.is_some() && ui.small_button("Clear Ext Filter").clicked() {
+                if self.state.selected_ext.is_some() && ui.small_button("Clear Ext Filter").clicked()
+                {
                     self.state.selected_ext = None;
                 }
             });
@@ -557,12 +796,134 @@ impl StorageTabController {
                         self.state.expanded.insert(nid);
                         self.rows_dirty = true;
                     }
+                    TreemapAction::CheckLocks(nid) => {
+                        pending_lock = Some(tree.full_path(nid));
+                    }
+                    TreemapAction::OpenFolder(nid) => {
+                        if let Some(n) = tree.nodes.get(nid) {
+                            pending_open = Some((tree.full_path(nid), n.is_dir));
+                        }
+                    }
+                    TreemapAction::CopyPath(nid) => {
+                        pending_copy = Some(tree.full_path(nid).to_string_lossy().into_owned());
+                    }
+                    TreemapAction::Recycle(nid) => {
+                        if let Some(n) = tree.nodes.get(nid) {
+                            pending_confirm = Some((
+                                nid,
+                                n.name.clone(),
+                                tree.full_path(nid),
+                                n.size,
+                                false,
+                            ));
+                        }
+                    }
+                    TreemapAction::PermanentDelete(nid) => {
+                        if let Some(n) = tree.nodes.get(nid) {
+                            pending_confirm = Some((
+                                nid,
+                                n.name.clone(),
+                                tree.full_path(nid),
+                                n.size,
+                                true,
+                            ));
+                        }
+                    }
                 }
             }
         }
+
+        if let Some(p) = pending_lock {
+            self.trigger_lock_check(p, ctx);
+        }
+        if let Some((p, is_dir)) = pending_open {
+            if let Err(e) = scanner::open_in_explorer(&p, is_dir) {
+                self.state.status_message = Some((e, true));
+            }
+        }
+        if let Some(s) = pending_copy {
+            ui.ctx().copy_text(s);
+            self.state.status_message = Some(("Copied path to clipboard.".into(), false));
+        }
+        if let Some((nid, name, path, size, perm)) = pending_confirm {
+            self.queue_confirm_delete(nid, &name, &path, size, perm);
+        }
     }
 
-    fn render_tree_table(&mut self, ui: &mut egui::Ui) {
+    fn render_lock_inspector_pane(&mut self, ui: &mut egui::Ui) {
+        theme::panel_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_icon(ui, UiIcon::Lock, theme::STATUS_WARN, 14.0);
+                ui.label(RichText::new("File Lock Inspector").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss Locks").clicked() {
+                        self.lock_target = None;
+                        self.lock_results = None;
+                        self.lock_checking = false;
+                    }
+                });
+            });
+
+            if let Some(target) = &self.lock_target {
+                ui.label(RichText::new(target).small().color(theme::TEXT_MUTED));
+            }
+            ui.separator();
+
+            if self.lock_checking {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Querying Windows Restart Manager...");
+                });
+                return;
+            }
+
+            let mut jump_pid: Option<u32> = None;
+            match &self.lock_results {
+                Some(Ok(owners)) if owners.is_empty() => {
+                    ui.label(
+                        RichText::new("No active file locks reported by Restart Manager.")
+                            .small()
+                            .color(theme::STATUS_OK),
+                    );
+                }
+                Some(Ok(owners)) => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for owner in owners {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} (PID {})", owner.app_name, owner.pid))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(&owner.process_type)
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Jump to Performance").clicked() {
+                                            jump_pid = Some(owner.pid);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                }
+                Some(Err(err)) => {
+                    ui.label(RichText::new(err).small().color(theme::STATUS_ERR));
+                }
+                None => {}
+            }
+
+            if let Some(pid) = jump_pid {
+                self.pending_action = StorageUiAction::JumpToProcessPid(pid);
+            }
+        });
+    }
+
+    fn render_tree_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(tree) = self.state.tree.as_ref() else {
             return;
         };
@@ -570,6 +931,10 @@ impl StorageTabController {
         let mut toggle_expand: Option<usize> = None;
         let mut select_node: Option<usize> = None;
         let mut drill_node: Option<usize> = None;
+        let mut lock_node: Option<PathBuf> = None;
+        let mut open_node: Option<(PathBuf, bool)> = None;
+        let mut copy_path: Option<String> = None;
+        let mut confirm_del: Option<(usize, String, PathBuf, u64, bool)> = None;
 
         TableBuilder::new(ui)
             .id_salt("storage_tree_table")
@@ -608,64 +973,148 @@ impl StorageTabController {
                         ui.add_space((depth as f32) * 14.0);
                         if node.is_dir && !node.children.is_empty() {
                             let is_open = self.state.expanded.contains(&nid);
-                            let arrow = if is_open { "v" } else { ">" };
-                            if ui.small_button(arrow).clicked() {
+                            let (chev_rect, chev_resp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                            chev_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    if is_open {
+                                        "Collapse folder"
+                                    } else {
+                                        "Expand folder"
+                                    },
+                                )
+                            });
+                            paint_small_icon(
+                                ui.painter(),
+                                chev_rect,
+                                if is_open {
+                                    UiIcon::ChevronDown
+                                } else {
+                                    UiIcon::ChevronRight
+                                },
+                                theme::TEXT_SECONDARY,
+                            );
+                            if chev_resp.clicked() {
                                 toggle_expand = Some(nid);
                             }
                         } else {
-                            ui.add_space(18.0);
+                            ui.add_space(16.0);
                         }
 
-                        let icon_color = if node.is_dir {
-                            Color32::from_rgb(250, 204, 21)
+                        draw_icon(
+                            ui,
+                            if node.is_dir {
+                                UiIcon::Folder
+                            } else {
+                                UiIcon::File
+                            },
+                            if node.is_dir {
+                                theme::FOLDER_TINT
+                            } else {
+                                theme::FILE_TINT
+                            },
+                            12.0,
+                        );
+
+                        let name_color = if node.is_dir {
+                            theme::TEXT_PRIMARY
                         } else {
-                            Color32::from_rgb(148, 163, 184)
+                            theme::TEXT_SECONDARY
                         };
                         let resp = ui.selectable_label(
                             is_selected,
-                            RichText::new(&node.name).color(icon_color),
+                            RichText::new(&node.name).color(name_color),
                         );
-                        if resp.clicked() {
+                        if resp.clicked() || resp.secondary_clicked() {
                             select_node = Some(nid);
                         }
                         if resp.double_clicked() && node.is_dir {
                             drill_node = Some(nid);
                         }
+                        resp.context_menu(|ui| {
+                            if node.is_dir && ui.button("Drill Down in Treemap").clicked() {
+                                drill_node = Some(nid);
+                                ui.close();
+                            }
+                            if ui.button("Check File Locks").clicked() {
+                                lock_node = Some(tree.full_path(nid));
+                                ui.close();
+                            }
+                            if ui.button("Open in Explorer").clicked() {
+                                open_node = Some((tree.full_path(nid), node.is_dir));
+                                ui.close();
+                            }
+                            if ui.button("Copy Path").clicked() {
+                                copy_path = Some(tree.full_path(nid).to_string_lossy().into_owned());
+                                ui.close();
+                            }
+                            if nid != 0 {
+                                ui.separator();
+                                if ui.button("Move to Recycle Bin...").clicked() {
+                                    confirm_del = Some((
+                                        nid,
+                                        node.name.clone(),
+                                        tree.full_path(nid),
+                                        node.size,
+                                        false,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new("Delete Permanently...")
+                                            .color(theme::STATUS_ERR),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_del = Some((
+                                        nid,
+                                        node.name.clone(),
+                                        tree.full_path(nid),
+                                        node.size,
+                                        true,
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
 
                     row.col(|ui| {
                         let (bar_rect, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width().max(40.0), 14.0),
-                            egui::Sense::hover(),
+                            Sense::hover(),
                         );
                         let painter = ui.painter_at(bar_rect);
-                        painter.rect_filled(bar_rect, 2.0, Color32::from_rgb(30, 35, 45));
+                        painter.rect_filled(bar_rect, 2.0, theme::BG_HEADER);
                         let fill_w = bar_rect.width() * pct;
                         let fill_rect = egui::Rect::from_min_size(
                             bar_rect.min,
                             egui::vec2(fill_w, bar_rect.height()),
                         );
-                        painter.rect_filled(fill_rect, 2.0, Color32::from_rgb(99, 102, 241));
+                        painter.rect_filled(fill_rect, 2.0, theme::ACCENT_SELECTION);
                         painter.text(
                             bar_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             format!("{:.1}%", pct * 100.0),
-                            egui::FontId::proportional(11.0),
-                            Color32::WHITE,
+                            egui::FontId::monospace(10.5),
+                            theme::TEXT_PRIMARY,
                         );
                     });
 
                     row.col(|ui| {
-                        ui.label(format_bytes(node.size));
+                        ui.monospace(format_bytes(node.size));
                     });
                     row.col(|ui| {
-                        ui.label(node.items.to_string());
+                        ui.monospace(node.items.to_string());
                     });
                     row.col(|ui| {
-                        ui.label(node.files.to_string());
+                        ui.monospace(node.files.to_string());
                     });
                     row.col(|ui| {
-                        ui.label(node.folders.to_string());
+                        ui.monospace(node.folders.to_string());
                     });
                 });
             });
@@ -684,9 +1133,24 @@ impl StorageTabController {
             self.state.expanded.insert(nid);
             self.rows_dirty = true;
         }
+        if let Some(p) = lock_node {
+            self.trigger_lock_check(p, ctx);
+        }
+        if let Some((p, is_dir)) = open_node {
+            if let Err(e) = scanner::open_in_explorer(&p, is_dir) {
+                self.state.status_message = Some((e, true));
+            }
+        }
+        if let Some(s) = copy_path {
+            ui.ctx().copy_text(s);
+            self.state.status_message = Some(("Copied path to clipboard.".into(), false));
+        }
+        if let Some((nid, name, path, size, perm)) = confirm_del {
+            self.queue_confirm_delete(nid, &name, &path, size, perm);
+        }
     }
 
-    fn render_file_table(&mut self, ui: &mut egui::Ui) {
+    fn render_file_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(tree) = self.state.tree.as_ref() else {
             return;
         };
@@ -707,6 +1171,9 @@ impl StorageTabController {
             .collect();
 
         let mut select_node: Option<usize> = None;
+        let mut lock_node: Option<PathBuf> = None;
+        let mut open_node: Option<PathBuf> = None;
+        let mut copy_path: Option<String> = None;
 
         TableBuilder::new(ui)
             .id_salt("storage_file_table")
@@ -732,30 +1199,58 @@ impl StorageTabController {
                     row.set_selected(is_selected);
 
                     row.col(|ui| {
-                        if ui.selectable_label(is_selected, &node.name).clicked() {
+                        draw_icon(ui, UiIcon::File, theme::FILE_TINT, 12.0);
+                        let resp = ui.selectable_label(is_selected, &node.name);
+                        if resp.clicked() || resp.secondary_clicked() {
                             select_node = Some(nid);
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("Check File Locks").clicked() {
+                                lock_node = Some(tree.full_path(nid));
+                                ui.close();
+                            }
+                            if ui.button("Open in Explorer").clicked() {
+                                open_node = Some(tree.full_path(nid));
+                                ui.close();
+                            }
+                            if ui.button("Copy Path").clicked() {
+                                copy_path = Some(tree.full_path(nid).to_string_lossy().into_owned());
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         let p = tree.full_path(nid);
                         ui.label(
                             RichText::new(p.to_string_lossy().as_ref())
                                 .small()
-                                .color(Color32::from_rgb(160, 170, 185)),
+                                .color(theme::TEXT_MUTED),
                         );
                     });
                     row.col(|ui| {
-                        ui.label(format_bytes(node.size));
+                        ui.monospace(format_bytes(node.size));
                     });
                     row.col(|ui| {
                         let pct = node.size as f64 / total_size as f64 * 100.0;
-                        ui.label(format!("{pct:.2}%"));
+                        ui.monospace(format!("{pct:.2}%"));
                     });
                 });
             });
 
         if let Some(nid) = select_node {
             self.state.selected_node = Some(nid);
+        }
+        if let Some(p) = lock_node {
+            self.trigger_lock_check(p, ctx);
+        }
+        if let Some(p) = open_node {
+            if let Err(e) = scanner::open_in_explorer(&p, false) {
+                self.state.status_message = Some((e, true));
+            }
+        }
+        if let Some(s) = copy_path {
+            ui.ctx().copy_text(s);
+            self.state.status_message = Some(("Copied path to clipboard.".into(), false));
         }
     }
 
@@ -791,17 +1286,13 @@ impl StorageTabController {
 
                     row.col(|ui| {
                         let (swatch, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                         ui.painter().rect_filled(
                             swatch,
                             2.0,
                             Color32::from_rgb(st.rgb[0], st.rgb[1], st.rgb[2]),
                         );
-                        let lbl = if st.ext.is_empty() {
-                            "(none)"
-                        } else {
-                            &st.ext
-                        };
+                        let lbl = if st.ext.is_empty() { "(none)" } else { &st.ext };
                         if ui.selectable_label(is_sel, lbl).clicked() {
                             clicked_ext = Some(st.ext.clone());
                         }
@@ -810,13 +1301,13 @@ impl StorageTabController {
                         ui.label(RichText::new(&st.description).small());
                     });
                     row.col(|ui| {
-                        ui.label(format!("{:.1}%", st.percent));
+                        ui.monospace(format!("{:.1}%", st.percent));
                     });
                     row.col(|ui| {
-                        ui.label(format_bytes(st.size));
+                        ui.monospace(format_bytes(st.size));
                     });
                     row.col(|ui| {
-                        ui.label(st.files.to_string());
+                        ui.monospace(st.files.to_string());
                     });
                 });
             });
@@ -832,6 +1323,7 @@ impl StorageTabController {
 
     fn render_programs_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::App, theme::TEXT_SECONDARY, 14.0);
             if self.state.programs_loading {
                 ui.spinner();
                 ui.label("Loading installed programs...");
@@ -842,7 +1334,7 @@ impl StorageTabController {
                         self.state.programs.len()
                     ))
                     .small()
-                    .color(Color32::from_rgb(160, 170, 185)),
+                    .color(theme::TEXT_SECONDARY),
                 );
             }
             ui.checkbox(&mut self.state.show_system_components, "Show System Components");
@@ -901,17 +1393,13 @@ impl StorageTabController {
                         ui.label(RichText::new(&p.publisher).small());
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&p.version).small());
+                        ui.monospace(&p.version);
                     });
                     row.col(|ui| {
                         if p.estimated_size_kb > 0 {
-                            ui.label(format_bytes(p.estimated_size_kb * 1024));
+                            ui.monospace(format_bytes(p.estimated_size_kb * 1024));
                         } else {
-                            ui.label(
-                                RichText::new("—")
-                                    .small()
-                                    .color(Color32::from_rgb(120, 130, 145)),
-                            );
+                            ui.label(RichText::new("—").small().color(theme::TEXT_MUTED));
                         }
                     });
                     row.col(|ui| {
@@ -919,9 +1407,7 @@ impl StorageTabController {
                     });
                     row.col(|ui| {
                         if ui
-                            .small_button(
-                                RichText::new("Uninstall").color(Color32::from_rgb(248, 113, 113)),
-                            )
+                            .small_button(RichText::new("Uninstall").color(theme::STATUS_ERR))
                             .clicked()
                         {
                             confirm_uninstall = Some(pidx);
@@ -976,7 +1462,7 @@ impl StorageTabController {
                 ui.label(
                     RichText::new(&modal.detail)
                         .small()
-                        .color(Color32::from_rgb(180, 190, 205)),
+                        .color(theme::TEXT_SECONDARY),
                 );
 
                 if modal.is_critical_path {
@@ -985,7 +1471,7 @@ impl StorageTabController {
                         RichText::new(
                             "WARNING: This is inside a protected Windows system folder. Deleting it can break your OS or installed apps.",
                         )
-                        .color(Color32::from_rgb(248, 113, 113))
+                        .color(theme::STATUS_ERR)
                         .strong(),
                     );
                 }
@@ -997,11 +1483,7 @@ impl StorageTabController {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(
-                                RichText::new("Confirm")
-                                    .strong()
-                                    .color(Color32::from_rgb(248, 113, 113)),
-                            )
+                            .button(RichText::new("Confirm").strong().color(theme::STATUS_ERR))
                             .clicked()
                         {
                             execute = true;
@@ -1013,41 +1495,31 @@ impl StorageTabController {
 
         if execute {
             match modal.action {
-                StorageConfirmAction::RecycleNode(nid) => {
-                    if let Some(tree) = &mut self.state.tree {
-                        let path = tree.full_path(nid);
-                        match scanner::move_to_recycle_bin(&path) {
-                            Ok(()) => {
-                                tree.remove_node(nid);
-                                self.state.selected_node = tree.nodes[nid].parent;
-                                self.tree_gen = self.tree_gen.wrapping_add(1);
-                                self.rows_dirty = true;
-                                self.state.status_message = Some((
-                                    format!("Moved {} to Recycle Bin.", path.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => self.state.status_message = Some((e, true)),
-                        }
-                    }
-                }
-                StorageConfirmAction::PermanentDeleteNode(nid) => {
-                    if let Some(tree) = &mut self.state.tree {
+                StorageConfirmAction::RecycleNode(nid) | StorageConfirmAction::PermanentDeleteNode(nid) => {
+                    let permanent = matches!(modal.action, StorageConfirmAction::PermanentDeleteNode(_));
+                    if let Some(tree) = &self.state.tree {
                         let path = tree.full_path(nid);
                         let is_dir = tree.nodes.get(nid).is_some_and(|n| n.is_dir);
-                        match scanner::delete_permanently(&path, is_dir) {
-                            Ok(()) => {
-                                tree.remove_node(nid);
-                                self.state.selected_node = tree.nodes[nid].parent;
-                                self.tree_gen = self.tree_gen.wrapping_add(1);
-                                self.rows_dirty = true;
-                                self.state.status_message = Some((
-                                    format!("Permanently deleted {}.", path.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => self.state.status_message = Some((e, true)),
-                        }
+                        let ctx_clone = ctx.clone();
+                        let repaint: Arc<dyn Fn() + Send + Sync> =
+                            Arc::new(move || ctx_clone.request_repaint());
+                        scanner::spawn_delete_or_recycle(
+                            path,
+                            permanent,
+                            is_dir,
+                            self.tree_gen,
+                            nid,
+                            self.worker_tx.clone(),
+                            Some(repaint),
+                        );
+                        self.state.status_message = Some((
+                            if permanent {
+                                "Deleting item in background...".into()
+                            } else {
+                                "Moving item to Recycle Bin...".into()
+                            },
+                            false,
+                        ));
                     }
                 }
                 StorageConfirmAction::UninstallProgram(pidx) => {

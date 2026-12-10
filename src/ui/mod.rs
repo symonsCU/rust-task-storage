@@ -330,7 +330,13 @@ impl eframe::App for PerfMonApp {
             });
 
         if self.active_tab == AppTab::Storage {
-            self.storage.render(ui);
+            match self.storage.render_tab(ui, self.state.is_elevated) {
+                storage::StorageUiAction::None => {}
+                storage::StorageUiAction::JumpToProcessPid(pid) => self.jump_to_pid(pid, now),
+                storage::StorageUiAction::RequestAdminElevation => {
+                    let _ = self.sampler.cmd_tx.send(SamplerCmd::RestartAsAdmin(self.hwnd));
+                }
+            }
             return;
         }
 
