@@ -55,21 +55,17 @@ pub fn format_install_date(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn has_drive_or_unc_prefix(s: &str) -> bool {
-    let b = s.as_bytes();
-    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with(r"\\")
-}
-
-fn ends_with_known_exe_ext(s: &str) -> bool {
-    KNOWN_EXE_EXTS.iter().any(|ext| {
-        s.len() >= ext.len()
-            && s.is_char_boundary(s.len() - ext.len())
-            && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext)
-    })
+fn is_launcher_exe(first: &str) -> bool {
+    let base = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    base.eq_ignore_ascii_case("msiexec")
+        || base.eq_ignore_ascii_case("msiexec.exe")
+        || base.eq_ignore_ascii_case("rundll32")
+        || base.eq_ignore_ascii_case("rundll32.exe")
 }
 
 fn find_unquoted_exe_split(s: &str) -> Option<usize> {
     let mut prev_ws = false;
+    let mut last_match = None;
     for (idx, ch) in s.char_indices() {
         if ch == '"' {
             break;
@@ -89,13 +85,13 @@ fn find_unquoted_exe_split(s: &str) -> Option<usize> {
                         .next()
                         .is_some_and(char::is_whitespace);
                 if next_ok {
-                    return Some(end);
+                    last_match = Some(end);
                 }
             }
         }
         prev_ws = ch.is_whitespace();
     }
-    None
+    last_match
 }
 
 fn tokenize_windows_args(rest: &str) -> Vec<String> {
@@ -129,6 +125,7 @@ fn tokenize_windows_args(rest: &str) -> Vec<String> {
                 } else if in_quotes && matches!(chars.peek(), Some('"')) {
                     chars.next();
                     current.push('"');
+                    in_quotes = false;
                 } else {
                     in_quotes = !in_quotes;
                 }
@@ -144,6 +141,7 @@ fn tokenize_windows_args(rest: &str) -> Vec<String> {
             if in_quotes && matches!(chars.peek(), Some('"')) {
                 chars.next();
                 current.push('"');
+                in_quotes = false;
             } else {
                 in_quotes = !in_quotes;
             }
@@ -167,7 +165,14 @@ pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
 
-    let (exe, rest) = if let Some(after_open) = s.strip_prefix('"') {
+    let (exe, rest) = if let Some(after_double) = s.strip_prefix("\"\"") {
+        let close_idx = after_double.find("\"\"")?;
+        let exe = &after_double[..close_idx];
+        if exe.trim().is_empty() || exe.contains('"') {
+            return None;
+        }
+        (exe, &after_double[close_idx + 2..])
+    } else if let Some(after_open) = s.strip_prefix('"') {
         let close_idx = after_open.find('"')?;
         let exe = &after_open[..close_idx];
         if exe.trim().is_empty() {
@@ -176,9 +181,7 @@ pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
         (exe, &after_open[close_idx + 1..])
     } else if let Some(ws_idx) = s.find(char::is_whitespace) {
         let first = &s[..ws_idx];
-        if ends_with_known_exe_ext(first)
-            || (!has_drive_or_unc_prefix(s) && !first.contains('\\') && !first.contains('/'))
-        {
+        if is_launcher_exe(first) {
             (first, &s[ws_idx..])
         } else if let Some(split_at) = find_unquoted_exe_split(s) {
             (&s[..split_at], &s[split_at..])
@@ -188,6 +191,10 @@ pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
     } else {
         (s, "")
     };
+
+    if exe.ends_with('\\') || exe.ends_with('/') {
+        return None;
+    }
 
     Some((exe.to_owned(), tokenize_windows_args(rest)))
 }
@@ -554,12 +561,77 @@ mod tests {
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![r"/P=C:\Dir\", "/S"]);
 
-        // Malformed / empty / unclosed quote
+        // Malformed / empty / unclosed quote / directory paths
         assert_eq!(parse_uninstall_command(""), None);
         assert_eq!(parse_uninstall_command("   \t\n "), None);
         assert_eq!(parse_uninstall_command(r#""""#), None);
+        assert_eq!(parse_uninstall_command(r#"""""#), None);
         assert_eq!(parse_uninstall_command(r#""  " /S"#), None);
         assert_eq!(parse_uninstall_command(r#""C:\Program Files\uninst.exe"#), None);
+        assert_eq!(parse_uninstall_command(r#""C:\App\" /S"#), None);
+        assert_eq!(parse_uninstall_command(r#""C:\App/" /S"#), None);
+        assert_eq!(parse_uninstall_command(r"C:\App\ /S"), None);
+        assert_eq!(parse_uninstall_command(r#"""C:\App\"" /S"#), None);
+    }
+
+    #[test]
+    fn parse_uninstall_command_handles_doubled_quotes_and_unquoted_edge_cases() {
+        // Win32 CommandLineToArgvW doubled-quote semantics inside quoted arguments
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" /A="foo""bar" /S"#)
+            .expect("doubled quote inside quoted arg");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![r#"/A=foo"bar /S"#]);
+
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" """ /S"#)
+            .expect("triple quote arg");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![r#"""#, "/S"]);
+
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" /P="C:\Dir\\""more" /S"#)
+            .expect("even backslashes before doubled quote");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![r#"/P=C:\Dir\"more /S"#]);
+
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" /MSG="say ""hi""" /S"#)
+            .expect("nested doubled quotes");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![r#"/MSG=say "hi""#, "/S"]);
+
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" """#)
+            .expect("empty quoted arg");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec![""]);
+
+        // Unquoted relative path with spaces
+        let (exe, args) = parse_uninstall_command(r"my folder\uninst.exe /S")
+            .expect("relative path with spaces");
+        assert_eq!(exe, r"my folder\uninst.exe");
+        assert_eq!(args, vec!["/S"]);
+
+        // Directory name containing ".exe " before actual executable
+        let (exe, args) = parse_uninstall_command(r"C:\My.exe Folder\uninst.exe /S")
+            .expect("dir name containing .exe before space");
+        assert_eq!(exe, r"C:\My.exe Folder\uninst.exe");
+        assert_eq!(args, vec!["/S"]);
+
+        // Launcher executables split immediately even if .msi appears later
+        let (exe, args) = parse_uninstall_command(r"msiexec /i C:\My Folder\pkg.msi")
+            .expect("bare msiexec with unquoted .msi arg");
+        assert_eq!(exe, "msiexec");
+        assert_eq!(args, vec!["/i", r"C:\My", r"Folder\pkg.msi"]);
+
+        let (exe, args) = parse_uninstall_command(r"C:\Windows\System32\rundll32.exe advpack.dll,LaunchINFSection C:\My Folder\x.inf")
+            .expect("rundll32 splits immediately");
+        assert_eq!(exe, r"C:\Windows\System32\rundll32.exe");
+        assert_eq!(args, vec!["advpack.dll,LaunchINFSection", r"C:\My", r"Folder\x.inf"]);
+
+        // Doubled outer quotes wrapping executable path
+        let (exe, args) = parse_uninstall_command(r#"""C:\App\uninst.exe"" /S"#)
+            .expect("doubled outer quotes");
+        assert_eq!(exe, r"C:\App\uninst.exe");
+        assert_eq!(args, vec!["/S"]);
+
+        assert_eq!(parse_uninstall_command(r#""""""#), None);
     }
 
     #[test]

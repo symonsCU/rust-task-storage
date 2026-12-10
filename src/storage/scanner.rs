@@ -124,6 +124,83 @@ struct WorkQueue {
     done_cv: Condvar,
 }
 
+fn to_win32_long_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return path.to_path_buf();
+    }
+
+    let normalized = if raw.contains('/') {
+        raw.replace('/', "\\")
+    } else {
+        raw.into_owned()
+    };
+
+    // UNC path: \\server\share\... -> \\?\UNC\server\share\...
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
+        let mut raw_parts = unc_rest.split('\\').filter(|s| !s.is_empty());
+        let Some(server) = raw_parts.next() else {
+            return path.to_path_buf();
+        };
+        let Some(share) = raw_parts.next() else {
+            return path.to_path_buf();
+        };
+        let mut tail_parts: Vec<&str> = Vec::new();
+        for seg in raw_parts {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                tail_parts.pop();
+            } else {
+                tail_parts.push(seg);
+            }
+        }
+        let mut out = String::with_capacity(8 + normalized.len());
+        out.push_str(r"\\?\UNC\");
+        out.push_str(server);
+        out.push('\\');
+        out.push_str(share);
+        for seg in tail_parts {
+            out.push('\\');
+            out.push_str(seg);
+        }
+        return PathBuf::from(out);
+    }
+
+    // Absolute DOS path: X:\... -> \\?\X:\...
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in normalized[3..].split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                parts.pop();
+            } else {
+                parts.push(seg);
+            }
+        }
+        let mut out = String::with_capacity(4 + normalized.len());
+        out.push_str(r"\\?\");
+        out.push_str(&normalized[..3]);
+        for (i, seg) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+        return PathBuf::from(out);
+    }
+
+    path.to_path_buf()
+}
+
 pub fn spawn_scan(
     root_path: String,
     tx: Sender<ScanEvent>,
@@ -134,21 +211,46 @@ pub fn spawn_scan(
         .name("storage-scan-coord".into())
         .spawn(move || {
             let started = Instant::now();
-            let clean_root = root_path.trim().trim_end_matches('\\').to_string();
-            let display_root = if clean_root.len() == 2 && clean_root.ends_with(':') {
+            let clean_root = root_path.trim().trim_end_matches(['\\', '/']).to_string();
+            let display_root = if (clean_root.len() == 2 && clean_root.ends_with(':'))
+                || (clean_root.len() == 6
+                    && (clean_root.starts_with(r"\\?\") || clean_root.starts_with(r"\\.\"))
+                    && clean_root.ends_with(':'))
+            {
                 format!("{clean_root}\\")
             } else {
                 clean_root
             };
 
-            if !Path::new(&display_root).exists() {
-                let _ = tx.send(ScanEvent::Error(format!(
-                    "Path does not exist: {display_root}"
-                )));
-                if let Some(r) = &repaint {
-                    r();
+            let root_p = Path::new(&display_root);
+            let meta_res = std::fs::metadata(root_p).or_else(|e| {
+                let long = to_win32_long_path(root_p);
+                if long != root_p {
+                    std::fs::metadata(&long)
+                } else {
+                    Err(e)
                 }
-                return;
+            });
+            match meta_res {
+                Err(_) => {
+                    let _ = tx.send(ScanEvent::Error(format!(
+                        "Path does not exist: {display_root}"
+                    )));
+                    if let Some(r) = &repaint {
+                        r();
+                    }
+                    return;
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    let _ = tx.send(ScanEvent::Error(format!(
+                        "Path is not a directory: {display_root}"
+                    )));
+                    if let Some(r) = &repaint {
+                        r();
+                    }
+                    return;
+                }
+                Ok(_) => {}
             }
 
             let wq = Arc::new(WorkQueue {
@@ -492,6 +594,25 @@ fn scan_single_dir(
     pattern_wide.push(b'*' as u16);
     pattern_wide.push(0);
 
+    // Win32 FindFirstFileExW enforces MAX_PATH (260) unless prefixed with \\?\
+    if pattern_wide.len() >= 240 {
+        let mut long_dir = to_win32_long_path(dir_path);
+        if long_dir == dir_path && dir_path.is_relative() {
+            if let Ok(cwd) = std::env::current_dir() {
+                long_dir = to_win32_long_path(&cwd.join(dir_path));
+            }
+        }
+        if long_dir != dir_path {
+            pattern_wide.clear();
+            pattern_wide.extend(long_dir.as_os_str().encode_wide());
+            if !pattern_wide.ends_with(&[b'\\' as u16]) {
+                pattern_wide.push(b'\\' as u16);
+            }
+            pattern_wide.push(b'*' as u16);
+            pattern_wide.push(0);
+        }
+    }
+
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle: HANDLE = unsafe {
         FindFirstFileExW(
@@ -603,6 +724,7 @@ fn normalize_win_dos_path(raw: &str) -> Option<(u8, Vec<String>)> {
         trimmed.to_owned()
     };
 
+    let is_verbatim = normalized.starts_with(r"\\?\");
     let dos_str = if let Some(rest) = normalized
         .strip_prefix(r"\\?\")
         .or_else(|| normalized.strip_prefix(r"\\.\"))
@@ -640,7 +762,15 @@ fn normalize_win_dos_path(raw: &str) -> Option<(u8, Vec<String>)> {
         if seg == ".." {
             segments.pop();
         } else {
-            segments.push(seg.to_ascii_lowercase());
+            let cleaned = if is_verbatim {
+                seg
+            } else {
+                seg.trim_end_matches(['.', ' '])
+            };
+            if cleaned.is_empty() {
+                continue;
+            }
+            segments.push(cleaned.to_ascii_lowercase());
         }
     }
     Some((drive, segments))
@@ -700,13 +830,44 @@ pub fn is_critical_windows_path(path: &Path) -> bool {
     let prog_files = std::env::var("ProgramFiles").ok();
     let prog_files_x86 = std::env::var("ProgramFiles(x86)").ok();
     let prog_data = std::env::var("ProgramData").ok();
-    is_critical_windows_path_with_env(
-        path,
-        sys_root.as_deref(),
-        prog_files.as_deref(),
-        prog_files_x86.as_deref(),
-        prog_data.as_deref(),
-    )
+    let check_env = |p: &Path| {
+        is_critical_windows_path_with_env(
+            p,
+            sys_root.as_deref(),
+            prog_files.as_deref(),
+            prog_files_x86.as_deref(),
+            prog_data.as_deref(),
+        )
+    };
+
+    if check_env(path) {
+        return true;
+    }
+
+    let raw = path.to_string_lossy();
+    let Some((drive, segments)) = normalize_win_dos_path(&raw) else {
+        return false;
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return check_env(&canon);
+    }
+
+    let drive_char = (drive as char).to_ascii_uppercase();
+    for prefix_len in (1..=segments.len()).rev() {
+        let mut candidate = PathBuf::from(format!("{drive_char}:\\"));
+        for seg in &segments[..prefix_len] {
+            candidate.push(seg);
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(&candidate) {
+            for seg in &segments[prefix_len..] {
+                canon.push(seg);
+            }
+            return check_env(&canon);
+        }
+    }
+
+    false
 }
 
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
@@ -862,7 +1023,9 @@ mod tests {
 
     impl Drop for TempDirFixture {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            if std::fs::remove_dir_all(&self.path).is_err() {
+                let _ = std::fs::remove_dir_all(to_win32_long_path(&self.path));
+            }
         }
     }
 
@@ -970,6 +1133,35 @@ mod tests {
             None,
             None,
         ));
+
+        // Win32 trailing dots & spaces on non-\\?\ DOS paths
+        assert!(crit(r"C:\Windows."));
+        assert!(crit(r"C:\Windows.\System32"));
+        assert!(crit(r"D:\Windows . \System32."));
+        assert!(!crit(r"C:\Windows.old."));
+    }
+
+    #[test]
+    fn is_critical_windows_path_resolves_short_8_3_and_trailing_dot_aliases() {
+        assert!(is_critical_windows_path(Path::new(r"C:\Windows.")));
+        assert!(is_critical_windows_path(Path::new(r"C:\Windows.\System32")));
+
+        if Path::new(r"C:\PROGRA~1").exists() {
+            assert!(is_critical_windows_path(Path::new(r"C:\PROGRA~1")));
+            assert!(is_critical_windows_path(Path::new(
+                r"C:\PROGRA~1\Common Files"
+            )));
+            assert!(is_critical_windows_path(Path::new(
+                r"C:\PROGRA~1\NonExistentSubdir"
+            )));
+        }
+        if Path::new(r"C:\PROGRA~2").exists() {
+            assert!(is_critical_windows_path(Path::new(r"C:\PROGRA~2")));
+        }
+
+        let temp_dir = std::env::temp_dir();
+        assert!(!is_critical_windows_path(&temp_dir));
+        assert!(!is_critical_windows_path(&temp_dir.join("NonExistentChild")));
     }
 
     #[test]
@@ -1046,6 +1238,90 @@ mod tests {
             }
         }
         assert!(saw_cancelled, "expected ScanEvent::Cancelled");
+    }
+
+    #[test]
+    fn spawn_scan_rejects_file_as_root_and_scans_beyond_max_path() {
+        // 1. Passing a regular file path must emit ScanEvent::Error, not Completed(0)
+        let fx = TempDirFixture::new("file_root_and_long");
+        let regular_file = fx.write_file("single_file.txt", b"hello");
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let repainted = Arc::new(AtomicBool::new(false));
+        let rp = Arc::clone(&repainted);
+        spawn_scan(
+            regular_file.to_string_lossy().into_owned(),
+            tx,
+            cancel,
+            Some(Arc::new(move || rp.store(true, Ordering::Relaxed))),
+        );
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ScanEvent::Error for file root");
+        match ev {
+            ScanEvent::Error(msg) => {
+                assert!(
+                    msg.contains("not a directory"),
+                    "expected 'not a directory' error, got: {msg}"
+                );
+            }
+            _ => panic!("expected ScanEvent::Error, got unexpected event (is_dir=false)"),
+        }
+        assert!(repainted.load(Ordering::Relaxed));
+
+        // 2. Deep >300-char nested directory scanned from normal non-\\?\ DOS root path
+        let deep_root = fx.path.join("long_root");
+        std::fs::create_dir_all(&deep_root).expect("create deep_root");
+
+        let mut deep_dir = deep_root.clone();
+        while deep_dir.to_string_lossy().len() < 310 {
+            deep_dir.push("segment_abcdefghij_1234567890");
+        }
+        let long_deep_dir = to_win32_long_path(&deep_dir);
+        std::fs::create_dir_all(&long_deep_dir).expect("create >310 char nested dirs via \\\\?\\");
+        let deep_file = long_deep_dir.join("payload.bin");
+        let payload = b"0123456789abcdef";
+        std::fs::write(&deep_file, payload).expect("write deep payload file");
+
+        let root_str = deep_root.to_string_lossy().into_owned();
+        assert!(!root_str.starts_with(r"\\?\"));
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_scan(root_str.clone(), tx, cancel, None);
+
+        let mut completed: Option<StorageTree> = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+            match ev {
+                ScanEvent::Completed(tree) => {
+                    completed = Some(tree);
+                    break;
+                }
+                ScanEvent::Error(e) => panic!("unexpected scan error on deep tree: {e}"),
+                ScanEvent::Cancelled => panic!("unexpected cancellation"),
+                ScanEvent::Progress(_) => {}
+            }
+        }
+        let tree = completed.expect("expected ScanEvent::Completed for deep tree");
+        assert_eq!(tree.nodes[0].files, 1, "expected 1 deep file beyond MAX_PATH");
+        assert_eq!(
+            tree.nodes[0].size,
+            payload.len() as u64,
+            "expected exact byte size"
+        );
+        let file_node_id = tree.top_files[0];
+        let full_path_str = tree.full_path(file_node_id).to_string_lossy().into_owned();
+        assert!(
+            !full_path_str.starts_with(r"\\?\"),
+            "full_path should preserve clean non-\\\\?\\ format: {full_path_str}"
+        );
+        assert!(
+            full_path_str.len() > 300,
+            "expected >300-char full_path, got len={}: {full_path_str}",
+            full_path_str.len()
+        );
+        assert!(full_path_str.ends_with("payload.bin"));
     }
 
     #[test]
