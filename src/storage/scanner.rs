@@ -23,7 +23,7 @@ use crate::platform::win_util::{
 };
 
 use super::model::{
-    DriveInfo, ScanEvent, ScanProgress, StorageNode, StorageTree, StorageWorkerEvent,
+    DriveInfo, ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree, StorageWorkerEvent,
 };
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
@@ -300,6 +300,21 @@ fn spawn_scan_impl(
                 Ok(_) => {}
             }
 
+            if let Ok(tree) = super::mft::try_scan_ntfs_mft(&display_root, &cancel, &tx, started) {
+                let _ = tx.send(ScanEvent::Completed(tree));
+                if let Some(r) = &repaint {
+                    r();
+                }
+                return;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(ScanEvent::Cancelled);
+                if let Some(r) = &repaint {
+                    r();
+                }
+                return;
+            }
+
             let wq = Arc::new(WorkQueue {
                 queue: Mutex::new(VecDeque::from([(ROOT_REF, PathBuf::from(&display_root))])),
                 queue_len: AtomicUsize::new(1),
@@ -470,6 +485,7 @@ fn spawn_scan_impl(
                 ext_stats: Vec::new(),
                 top_files: Vec::new(),
                 scan_duration: Duration::ZERO,
+                scan_source: ScanSource::DirectoryWalk,
             };
             tree.finalize();
             tree.scan_duration = started.elapsed();
