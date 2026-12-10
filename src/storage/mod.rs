@@ -1,3 +1,16 @@
 pub mod model;
 pub mod programs;
 pub mod scanner;
+
+pub use model::{
+    DriveInfo, ExtStat, InstalledProgram, ProgramEvent, ScanEvent, ScanProgress, StorageNode,
+    StorageTree, StorageWorkerEvent,
+};
+pub use programs::{
+    decode_reg_string_value, format_install_date, load_installed_programs, parse_uninstall_command,
+    spawn_load_programs, spawn_uninstall, uninstall_program,
+};
+pub use scanner::{
+    delete_permanently, enumerate_drives, is_critical_windows_path, move_to_recycle_bin,
+    open_in_explorer, spawn_delete_or_recycle, spawn_enumerate_drives, spawn_scan,
+};
