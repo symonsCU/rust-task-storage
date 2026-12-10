@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Pos2, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, Color32, RichText, Sense, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use rust_task_storage::model::{
+use crate::model::{
     AccessState, AppState, ConfirmEndDialog, ConfirmKind, CulpritFilter, CulpritFlags, GroupMode,
     ProcessAction, ProcessEntry, ProcessGroup, ProcessKey, RowId, SamplerCmd, SortColumn,
     TerminationPolicy, ViewMode,
@@ -384,16 +384,16 @@ pub fn render_process_table(
                             );
                         });
                         row.col(|ui| {
-                            ui.label(format!("{:.1}%", g.total_cpu_pct));
+                            ui.monospace(format!("{:.1}%", g.total_cpu_pct));
                         });
                         row.col(|ui| {
-                            ui.label(format!("{:.1}%", g.total_gpu_pct));
+                            ui.monospace(format!("{:.1}%", g.total_gpu_pct));
                         });
                         row.col(|ui| {
-                            ui.label(format_bytes(g.total_private_ws));
+                            ui.monospace(format_bytes(g.total_private_ws));
                         });
                         row.col(|ui| {
-                            ui.label(format_bps(g.total_io_bps));
+                            ui.monospace(format_bps(g.total_io_bps));
                         });
                         row.col(|ui| {
                             if let Some(rk) = g.root_key {
@@ -436,9 +436,60 @@ pub fn render_process_table(
                             if is_selected {
                                 text = text.strong();
                             }
-                            if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
+                            let name_resp = ui.add(egui::Label::new(text).sense(Sense::click()));
+                            if name_resp.clicked() {
                                 select_key = Some(key);
                             }
+                            name_resp.context_menu(|ui| {
+                                if ui.button("Inspect Details").clicked() {
+                                    select_key = Some(key);
+                                    ui.close();
+                                }
+                                if p.alive && p.policy != TerminationPolicy::Blocked {
+                                    if let Some(hwnd) = p.close_hwnd {
+                                        if ui.button("Graceful Close").clicked() {
+                                            close_req = Some((p.key, hwnd, p.name.to_string()));
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button("Force Kill...").clicked() {
+                                        confirm_req = Some(ConfirmEndDialog {
+                                            key: p.key,
+                                            name: p.name.to_string(),
+                                            window_title: p
+                                                .window_title
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            policy: p.policy,
+                                            kind: ConfirmKind::ForceKill,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("End Process Tree...").clicked() {
+                                        confirm_req = Some(ConfirmEndDialog {
+                                            key: p.key,
+                                            name: p.name.to_string(),
+                                            window_title: p
+                                                .window_title
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            policy: p.policy,
+                                            kind: ConfirmKind::EndTree,
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                                if let Some(path) = &p.exe_path {
+                                    if ui.button("Open File Location").clicked() {
+                                        let _ = cmd_tx.send(SamplerCmd::ExecuteAction(
+                                            ProcessAction::OpenFolder {
+                                                path: path.to_string(),
+                                            },
+                                        ));
+                                        ui.close();
+                                    }
+                                }
+                            });
                             if let Some(title) = &p.window_title {
                                 let short: String = title.chars().take(28).collect();
                                 ui.label(
@@ -454,19 +505,21 @@ pub fn render_process_table(
                         });
 
                         row.col(|ui| {
-                            ui.label(format!("{:.1}%", p.cpu_pct));
+                            ui.monospace(format!("{:.1}%", p.cpu_pct));
                         });
 
                         row.col(|ui| {
-                            ui.label(format!("{:.1}%", p.gpu_pct));
+                            ui.monospace(format!("{:.1}%", p.gpu_pct));
                         });
 
                         row.col(|ui| {
-                            ui.label(format_bytes(p.private_ws_bytes));
+                            ui.monospace(format_bytes(p.private_ws_bytes));
                         });
 
                         row.col(|ui| {
-                            ui.label(format_bps(p.io_read_bps.saturating_add(p.io_write_bps)));
+                            ui.monospace(format_bps(
+                                p.io_read_bps.saturating_add(p.io_write_bps),
+                            ));
                         });
 
                         row.col(|ui| {
@@ -598,22 +651,17 @@ fn sort_header(ui: &mut Ui, label: &str, col: SortColumn, state: &AppState) -> b
 
 fn draw_expand_arrow(ui: &mut Ui, expanded: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-    let c = rect.center();
-    let color = Color32::from_rgb(180, 190, 205);
-    let pts = if expanded {
-        vec![
-            Pos2::new(c.x - 4.0, c.y - 2.5),
-            Pos2::new(c.x + 4.0, c.y - 2.5),
-            Pos2::new(c.x, c.y + 3.5),
-        ]
+    let icon = if expanded {
+        crate::ui::icons::UiIcon::ChevronDown
     } else {
-        vec![
-            Pos2::new(c.x - 2.5, c.y - 4.0),
-            Pos2::new(c.x + 3.5, c.y),
-            Pos2::new(c.x - 2.5, c.y + 4.0),
-        ]
+        crate::ui::icons::UiIcon::ChevronRight
     };
-    ui.painter().add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    crate::ui::icons::paint_small_icon(
+        ui.painter(),
+        rect,
+        icon,
+        crate::ui::theme::TEXT_SECONDARY,
+    );
     resp.clicked()
 }
 

@@ -54,6 +54,13 @@ pub struct ExtStat {
     pub percent: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScanSource {
+    #[default]
+    DirectoryWalk,
+    NtfsMft,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StorageTree {
     pub root_path: String,
@@ -61,6 +68,7 @@ pub struct StorageTree {
     pub ext_stats: Vec<ExtStat>,
     pub top_files: Vec<usize>,
     pub scan_duration: Duration,
+    pub scan_source: ScanSource,
 }
 
 impl StorageTree {
@@ -322,6 +330,16 @@ pub enum ScanEvent {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLockOwner {
+    pub pid: u32,
+    pub app_name: String,
+    pub service_short_name: String,
+    pub process_type: String,
+    pub restartable: bool,
+    pub locked_path: String,
+}
+
 #[derive(Debug)]
 pub enum StorageWorkerEvent {
     DrivesLoaded(Vec<DriveInfo>),
@@ -330,6 +348,10 @@ pub enum StorageWorkerEvent {
         node_id: usize,
         permanent: bool,
         result: Result<String, String>,
+    },
+    LocksChecked {
+        target: String,
+        result: Result<Vec<FileLockOwner>, String>,
     },
 }
 
