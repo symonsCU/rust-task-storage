@@ -340,6 +340,56 @@ pub struct FileLockOwner {
     pub locked_path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DupOptions {
+    pub min_bytes: u64,
+    pub include_system: bool,
+}
+
+impl Default for DupOptions {
+    fn default() -> Self {
+        Self {
+            min_bytes: 1024 * 1024,
+            include_system: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DupFile {
+    pub node_id: usize,
+    pub path: PathBuf,
+    pub modified_unix_secs: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub hash_hex: String,
+    pub file_size: u64,
+    pub files: Vec<DupFile>,
+}
+
+impl DuplicateGroup {
+    pub fn wasted_bytes(&self) -> u64 {
+        self.file_size
+            .saturating_mul((self.files.len() as u64).saturating_sub(1))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DupProgress {
+    pub hashed_files: usize,
+    pub total_candidates: usize,
+    pub bytes_hashed: u64,
+}
+
+pub enum DupEvent {
+    Progress(DupProgress),
+    Completed(Vec<DuplicateGroup>),
+    Cancelled,
+    Error(String),
+}
+
 #[derive(Debug)]
 pub enum StorageWorkerEvent {
     DrivesLoaded(Vec<DriveInfo>),
@@ -352,6 +402,12 @@ pub enum StorageWorkerEvent {
     LocksChecked {
         target: String,
         result: Result<Vec<FileLockOwner>, String>,
+    },
+    DupRecycleCompleted {
+        tree_gen: u64,
+        group_hash: String,
+        recycled_node_ids: Vec<usize>,
+        failed_path: Option<(PathBuf, String)>,
     },
 }
 
@@ -380,6 +436,7 @@ pub enum StorageSubView {
     #[default]
     TreeView,
     FileView,
+    Duplicates,
     InstalledPrograms,
 }
 
@@ -387,6 +444,7 @@ pub enum StorageSubView {
 pub enum StorageConfirmAction {
     RecycleNode(usize),
     PermanentDeleteNode(usize),
+    RecycleDupExtras(usize),
     UninstallProgram(usize),
 }
 
