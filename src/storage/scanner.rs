@@ -201,36 +201,83 @@ fn to_win32_long_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn join_base_for_long_path(base: &Path, rel: &Path) -> PathBuf {
+    let base_str = base.to_string_lossy();
+    if let Some(rest) = base_str.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}")).join(rel)
+    } else if let Some(rest) = base_str.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            PathBuf::from(rest).join(rel)
+        } else {
+            base.join(rel)
+        }
+    } else {
+        base.join(rel)
+    }
+}
+
+fn resolve_scan_root_metadata(
+    root_p: &Path,
+    cwd: Option<&Path>,
+) -> std::io::Result<std::fs::Metadata> {
+    std::fs::metadata(root_p).or_else(|e| {
+        let long = if root_p.is_relative() {
+            match cwd {
+                Some(base) => to_win32_long_path(&join_base_for_long_path(base, root_p)),
+                None => return Err(e),
+            }
+        } else {
+            to_win32_long_path(root_p)
+        };
+        if long != root_p {
+            std::fs::metadata(&long)
+        } else {
+            Err(e)
+        }
+    })
+}
+
 pub fn spawn_scan(
     root_path: String,
     tx: Sender<ScanEvent>,
     cancel: Arc<AtomicBool>,
     repaint: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    spawn_scan_impl(root_path, None, tx, cancel, repaint);
+}
+
+fn spawn_scan_impl(
+    root_path: String,
+    cwd_override: Option<PathBuf>,
+    tx: Sender<ScanEvent>,
+    cancel: Arc<AtomicBool>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let clean_root = root_path.trim().trim_end_matches(['\\', '/']).to_string();
+    let display_root = if (clean_root.len() == 2 && clean_root.ends_with(':'))
+        || (clean_root.len() == 6
+            && (clean_root.starts_with(r"\\?\") || clean_root.starts_with(r"\\.\"))
+            && clean_root.ends_with(':'))
+    {
+        format!("{clean_root}\\")
+    } else {
+        clean_root
+    };
+    let cwd = cwd_override.or_else(|| {
+        if Path::new(&display_root).is_relative() {
+            std::env::current_dir().ok()
+        } else {
+            None
+        }
+    });
+
     std::thread::Builder::new()
         .name("storage-scan-coord".into())
         .spawn(move || {
             let started = Instant::now();
-            let clean_root = root_path.trim().trim_end_matches(['\\', '/']).to_string();
-            let display_root = if (clean_root.len() == 2 && clean_root.ends_with(':'))
-                || (clean_root.len() == 6
-                    && (clean_root.starts_with(r"\\?\") || clean_root.starts_with(r"\\.\"))
-                    && clean_root.ends_with(':'))
-            {
-                format!("{clean_root}\\")
-            } else {
-                clean_root
-            };
-
             let root_p = Path::new(&display_root);
-            let meta_res = std::fs::metadata(root_p).or_else(|e| {
-                let long = to_win32_long_path(root_p);
-                if long != root_p {
-                    std::fs::metadata(&long)
-                } else {
-                    Err(e)
-                }
-            });
+            let meta_res = resolve_scan_root_metadata(root_p, cwd.as_deref());
             match meta_res {
                 Err(_) => {
                     let _ = tx.send(ScanEvent::Error(format!(
@@ -279,6 +326,7 @@ pub fn spawn_scan(
                 let files_scanned = Arc::clone(&files_scanned);
                 let folders_scanned = Arc::clone(&folders_scanned);
                 let bytes_scanned = Arc::clone(&bytes_scanned);
+                let worker_cwd = cwd.clone();
 
                 let h = std::thread::Builder::new()
                     .name(format!("storage-scan-{idx}"))
@@ -286,6 +334,7 @@ pub fn spawn_scan(
                         scan_worker(
                             worker_id,
                             workers,
+                            worker_cwd.as_deref(),
                             &wq,
                             &cancel,
                             &files_scanned,
@@ -305,6 +354,7 @@ pub fn spawn_scan(
                 worker_results[0] = Some(scan_worker(
                     0,
                     1,
+                    cwd.as_deref(),
                     &wq,
                     &cancel,
                     &files_scanned,
@@ -432,9 +482,11 @@ pub fn spawn_scan(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_worker(
     worker_id: u16,
     workers_count: usize,
+    cwd: Option<&Path>,
     wq: &WorkQueue,
     cancel: &AtomicBool,
     files_scanned: &AtomicU64,
@@ -446,6 +498,7 @@ fn scan_worker(
     let mut local_stack: Vec<(NodeRef, PathBuf)> = Vec::new();
     let mut subdirs: Vec<(NodeRef, PathBuf)> = Vec::new();
     let mut pattern_wide: Vec<u16> = Vec::with_capacity(260);
+    let cwd_wide_len = cwd.map_or(0, |p| p.as_os_str().encode_wide().count());
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -506,6 +559,8 @@ fn scan_worker(
             worker_id,
             dir_ref,
             &dir_path,
+            cwd,
+            cwd_wide_len,
             cancel,
             &mut pattern_wide,
             &mut local_nodes,
@@ -575,17 +630,12 @@ pub(crate) fn extract_lowercase_ext(name: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_single_dir(
-    worker_id: u16,
-    dir_ref: NodeRef,
+fn populate_find_pattern(
     dir_path: &Path,
-    cancel: &AtomicBool,
+    cwd: Option<&Path>,
+    cwd_wide_len: usize,
     pattern_wide: &mut Vec<u16>,
-    local_nodes: &mut Vec<StorageNode>,
-    local_parents: &mut Vec<NodeRef>,
-    subdirs: &mut Vec<(NodeRef, PathBuf)>,
-) -> (u64, u64, u64) {
+) {
     pattern_wide.clear();
     pattern_wide.extend(dir_path.as_os_str().encode_wide());
     if !pattern_wide.ends_with(&[b'\\' as u16]) {
@@ -594,14 +644,22 @@ fn scan_single_dir(
     pattern_wide.push(b'*' as u16);
     pattern_wide.push(0);
 
+    let effective_wide_len = if dir_path.is_relative() {
+        cwd_wide_len
+            .saturating_add(1)
+            .saturating_add(pattern_wide.len())
+    } else {
+        pattern_wide.len()
+    };
+
     // Win32 FindFirstFileExW enforces MAX_PATH (260) unless prefixed with \\?\
-    if pattern_wide.len() >= 240 {
-        let mut long_dir = to_win32_long_path(dir_path);
-        if long_dir == dir_path && dir_path.is_relative() {
-            if let Ok(cwd) = std::env::current_dir() {
-                long_dir = to_win32_long_path(&cwd.join(dir_path));
-            }
-        }
+    if effective_wide_len >= 240 {
+        let long_dir = if dir_path.is_relative() {
+            cwd.map(|base| to_win32_long_path(&join_base_for_long_path(base, dir_path)))
+                .unwrap_or_else(|| to_win32_long_path(dir_path))
+        } else {
+            to_win32_long_path(dir_path)
+        };
         if long_dir != dir_path {
             pattern_wide.clear();
             pattern_wide.extend(long_dir.as_os_str().encode_wide());
@@ -612,6 +670,22 @@ fn scan_single_dir(
             pattern_wide.push(0);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_single_dir(
+    worker_id: u16,
+    dir_ref: NodeRef,
+    dir_path: &Path,
+    cwd: Option<&Path>,
+    cwd_wide_len: usize,
+    cancel: &AtomicBool,
+    pattern_wide: &mut Vec<u16>,
+    local_nodes: &mut Vec<StorageNode>,
+    local_parents: &mut Vec<NodeRef>,
+    subdirs: &mut Vec<(NodeRef, PathBuf)>,
+) -> (u64, u64, u64) {
+    populate_find_pattern(dir_path, cwd, cwd_wide_len, pattern_wide);
 
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle: HANDLE = unsafe {
@@ -1322,6 +1396,135 @@ mod tests {
             full_path_str.len()
         );
         assert!(full_path_str.ends_with("payload.bin"));
+    }
+
+    #[test]
+    fn spawn_scan_handles_deep_relative_root_beyond_max_path() {
+        let fx = TempDirFixture::new("rel_deep");
+        let mut deep_cwd = fx.path.clone();
+        while deep_cwd.to_string_lossy().len() < 220 {
+            deep_cwd.push("cwd_seg_12345678");
+        }
+        let cur_len = deep_cwd.to_string_lossy().len();
+        if cur_len < 244 {
+            let pad = (244 - cur_len).saturating_sub(1).max(4);
+            deep_cwd.push("d".repeat(pad));
+        }
+        assert!(
+            (240..=255).contains(&deep_cwd.to_string_lossy().len()),
+            "expected deep_cwd in 240..=255 chars, got {}",
+            deep_cwd.to_string_lossy().len()
+        );
+        let long_cwd = to_win32_long_path(&deep_cwd);
+        std::fs::create_dir_all(&long_cwd).expect("create deep cwd base");
+
+        let rel_sub = "sub_1234567890_1234567890_1234567890";
+        let rel_dir = deep_cwd.join(rel_sub);
+        let long_rel_dir = to_win32_long_path(&rel_dir);
+        assert!(
+            rel_dir.to_string_lossy().len() > 265,
+            "combined path must exceed MAX_PATH: {}",
+            rel_dir.to_string_lossy().len()
+        );
+        std::fs::create_dir_all(long_rel_dir.join("nested")).expect("create deep rel subdirs");
+        std::fs::write(long_rel_dir.join("deep_rel.txt"), b"123456").expect("write deep_rel.txt");
+        std::fs::write(long_rel_dir.join("nested").join("leaf.bin"), b"abcd")
+            .expect("write leaf.bin");
+
+        // 1. Direct helper checks (race-free with injected cwd)
+        let dir_meta = resolve_scan_root_metadata(Path::new(rel_sub), Some(&deep_cwd))
+            .expect("metadata for deep relative directory");
+        assert!(dir_meta.is_dir());
+
+        let rel_file = format!("{rel_sub}\\deep_rel.txt");
+        let file_meta = resolve_scan_root_metadata(Path::new(&rel_file), Some(&deep_cwd))
+            .expect("metadata for deep relative file");
+        assert!(!file_meta.is_dir());
+
+        assert!(resolve_scan_root_metadata(
+            Path::new("nonexistent_relative_dir"),
+            Some(&deep_cwd)
+        )
+        .is_err());
+
+        let cwd_wide_len = deep_cwd.as_os_str().encode_wide().count();
+        let mut pattern_wide = Vec::new();
+        populate_find_pattern(
+            Path::new(rel_sub),
+            Some(&deep_cwd),
+            cwd_wide_len,
+            &mut pattern_wide,
+        );
+        let pat_str = wide_slice_to_string(&pattern_wide);
+        assert!(
+            pat_str.starts_with(r"\\?\") && pat_str.ends_with(r"\*"),
+            "expected \\\\?\\...\\* pattern, got: {pat_str}"
+        );
+
+        // 2. Full coordinator + worker pipeline with injected cwd (race-free)
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_scan_impl(rel_sub.to_owned(), Some(deep_cwd.clone()), tx, cancel, None);
+        let mut completed: Option<StorageTree> = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+            match ev {
+                ScanEvent::Completed(tree) => {
+                    completed = Some(tree);
+                    break;
+                }
+                ScanEvent::Error(e) => panic!("unexpected error on deep relative root: {e}"),
+                ScanEvent::Cancelled => panic!("unexpected cancellation"),
+                ScanEvent::Progress(_) => {}
+            }
+        }
+        let tree = completed.expect("expected ScanEvent::Completed for deep relative root");
+        assert_eq!(tree.nodes[0].files, 2);
+        assert_eq!(tree.nodes[0].folders, 1);
+        assert_eq!(tree.nodes[0].size, 10);
+        let top_file_path = tree
+            .full_path(tree.top_files[0])
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !top_file_path.starts_with(r"\\?\") && top_file_path.starts_with(rel_sub),
+            "full_path should remain clean relative path: {top_file_path}"
+        );
+
+        // 3. End-to-end spawn_scan with real process CWD (serialized & restored via RAII guard)
+        if deep_cwd.to_string_lossy().len() <= 255 {
+            static CWD_LOCK: Mutex<()> = Mutex::new(());
+            struct CwdGuard(PathBuf);
+            impl Drop for CwdGuard {
+                fn drop(&mut self) {
+                    let _ = std::env::set_current_dir(&self.0);
+                }
+            }
+
+            let _lock = CWD_LOCK.lock().expect("lock cwd");
+            let orig_cwd = std::env::current_dir().expect("read current_dir");
+            let _guard = CwdGuard(orig_cwd);
+            if std::env::set_current_dir(&deep_cwd).is_ok() {
+                let (tx, rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                spawn_scan(rel_sub.to_owned(), tx, cancel, None);
+                let mut completed_live: Option<StorageTree> = None;
+                while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+                    match ev {
+                        ScanEvent::Completed(tree) => {
+                            completed_live = Some(tree);
+                            break;
+                        }
+                        ScanEvent::Error(e) => panic!("unexpected live deep rel scan error: {e}"),
+                        ScanEvent::Cancelled => panic!("unexpected cancellation"),
+                        ScanEvent::Progress(_) => {}
+                    }
+                }
+                let live_tree = completed_live.expect("expected Completed for live deep cwd scan");
+                assert_eq!(live_tree.nodes[0].files, 2);
+                assert_eq!(live_tree.nodes[0].folders, 1);
+                assert_eq!(live_tree.nodes[0].size, 10);
+            }
+        }
     }
 
     #[test]
