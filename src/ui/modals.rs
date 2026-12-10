@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Context, RichText};
 
-use rust_task_storage::model::{
+use crate::model::{
     AccessState, AppState, ConfirmEndDialog, ConfirmKind, ProcessAction, ProcessEntry, SamplerCmd,
     TerminationPolicy,
 };
@@ -22,8 +22,8 @@ pub fn render_detail_drawer(ui: &mut egui::Ui, state: &mut AppState, cmd_tx: &Se
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(Color32::from_rgb(24, 27, 34))
-                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(52, 58, 70)))
+                .fill(crate::ui::theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, crate::ui::theme::BORDER_HAIRLINE))
                 .inner_margin(egui::Margin::same(10)),
         )
         .show(ui, |ui| {
