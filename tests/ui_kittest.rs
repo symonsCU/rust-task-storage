@@ -184,3 +184,47 @@ fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
     harness2.run();
     assert!(harness2.query_by_label("Scan with MFT (Admin)").is_none());
 }
+
+#[test]
+fn storage_duplicates_subtab_renders_controls_and_groups() {
+    use rust_task_storage::storage::model::{DupFile, DuplicateGroup};
+    use std::path::PathBuf;
+
+    let mut ctrl = StorageTabController::new();
+    ctrl.state.tree = Some(sample_tree());
+    ctrl.show_dup_results_for_test(vec![DuplicateGroup {
+        hash_hex: "deadbeef01234567".into(),
+        file_size: 4_000_000,
+        files: vec![
+            DupFile {
+                node_id: 1,
+                path: PathBuf::from(r"C:\Sample\archive.zip"),
+                modified_unix_secs: 2000,
+            },
+            DupFile {
+                node_id: 3,
+                path: PathBuf::from(r"C:\Sample\Logs\archive_copy.zip"),
+                modified_unix_secs: 1000,
+            },
+        ],
+    }]);
+
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1180.0, 760.0))
+        .build_ui(move |ui| {
+            ctrl.render(ui);
+        });
+
+    harness.run();
+    assert!(harness.query_by_label("Duplicates").is_some());
+    harness.get_by_label("Duplicates").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Find Duplicates").is_some());
+    assert!(harness.query_by_label("Include System Folders").is_some());
+    assert!(harness.query_by_label("Recycle Extras (Keep Newest)").is_some());
+
+    harness.get_by_label("Recycle Extras (Keep Newest)").click();
+    harness.run();
+    assert!(harness.query_by_label("Confirm").is_some());
+}
