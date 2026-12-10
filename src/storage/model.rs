@@ -96,30 +96,36 @@ impl StorageTree {
             return;
         }
 
-        // Bottom-up pass: nodes are appended top-down or arbitrarily, so compute depth order via BFS from root.
+        // Bottom-up pass: nodes are appended arbitrarily across workers, so compute depth order via BFS from root.
         let mut order = Vec::with_capacity(self.nodes.len());
+        let mut visited = vec![false; self.nodes.len()];
         order.push(0usize);
+        visited[0] = true;
         let mut idx = 0usize;
         while idx < order.len() {
             let nid = order[idx];
             idx += 1;
-            let children = self.nodes[nid].children.clone();
-            order.extend(children);
+            for &cid in &self.nodes[nid].children {
+                if cid < visited.len() && !visited[cid] {
+                    visited[cid] = true;
+                    order.push(cid);
+                }
+            }
         }
 
         for &nid in order.iter().rev() {
-            let node = &self.nodes[nid];
-            if node.removed || !node.is_dir {
+            if self.nodes[nid].removed || !self.nodes[nid].is_dir {
                 continue;
             }
-            let children = node.children.clone();
             let mut size = 0u64;
             let mut items = 0u64;
             let mut files = 0u64;
             let mut folders = 0u64;
-            let mut latest_mod = node.modified_unix_secs;
+            let mut latest_mod = self.nodes[nid].modified_unix_secs;
 
-            for cid in children {
+            let child_len = self.nodes[nid].children.len();
+            for i in 0..child_len {
+                let cid = self.nodes[nid].children[i];
                 let c = &self.nodes[cid];
                 if c.removed {
                     continue;
@@ -149,7 +155,12 @@ impl StorageTree {
             if self.nodes[nid].is_dir && !self.nodes[nid].children.is_empty() {
                 let mut children = std::mem::take(&mut self.nodes[nid].children);
                 children.retain(|&c| !self.nodes[c].removed);
-                children.sort_by(|&a, &b| self.nodes[b].size.cmp(&self.nodes[a].size));
+                children.sort_unstable_by(|&a, &b| {
+                    self.nodes[b]
+                        .size
+                        .cmp(&self.nodes[a].size)
+                        .then_with(|| a.cmp(&b))
+                });
                 self.nodes[nid].children = children;
             }
         }
@@ -159,29 +170,31 @@ impl StorageTree {
 
     pub fn rebuild_ext_and_top_files(&mut self) {
         let total_size = self.nodes.first().map(|n| n.size).unwrap_or(0).max(1);
-        let mut ext_map: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut files: Vec<usize> = Vec::new();
+        let est_files = self
+            .nodes
+            .first()
+            .map(|n| n.files as usize)
+            .unwrap_or(0)
+            .min(self.nodes.len());
+        let mut ext_map: HashMap<&str, (u64, u64)> = HashMap::new();
+        let mut files: Vec<usize> = Vec::with_capacity(est_files);
 
         for node in &self.nodes {
             if node.removed || node.is_dir {
                 continue;
             }
-            let entry = ext_map.entry(node.ext.clone()).or_insert((0, 0));
+            let entry = ext_map.entry(node.ext.as_str()).or_insert((0, 0));
             entry.0 = entry.0.saturating_add(node.size);
             entry.1 = entry.1.saturating_add(1);
             files.push(node.id);
         }
 
-        files.sort_by(|&a, &b| self.nodes[b].size.cmp(&self.nodes[a].size));
-        files.truncate(5_000);
-        self.top_files = files;
-
         let mut stats: Vec<ExtStat> = ext_map
             .into_iter()
             .map(|(ext, (size, count))| {
-                let (rgb, desc) = ext_color_and_desc(&ext);
+                let (rgb, desc) = ext_color_and_desc(ext);
                 ExtStat {
-                    ext,
+                    ext: ext.to_owned(),
                     description: desc.to_string(),
                     rgb,
                     size,
@@ -190,7 +203,26 @@ impl StorageTree {
                 }
             })
             .collect();
-        stats.sort_by_key(|a| std::cmp::Reverse(a.size));
+        stats.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.ext.cmp(&b.ext)));
+
+        const TOP_FILES_CAP: usize = 5_000;
+        if files.len() > TOP_FILES_CAP {
+            files.select_nth_unstable_by(TOP_FILES_CAP - 1, |&a, &b| {
+                self.nodes[b]
+                    .size
+                    .cmp(&self.nodes[a].size)
+                    .then_with(|| a.cmp(&b))
+            });
+            files.truncate(TOP_FILES_CAP);
+        }
+        files.sort_unstable_by(|&a, &b| {
+            self.nodes[b]
+                .size
+                .cmp(&self.nodes[a].size)
+                .then_with(|| a.cmp(&b))
+        });
+
+        self.top_files = files;
         self.ext_stats = stats;
     }
 
@@ -288,6 +320,17 @@ pub enum ScanEvent {
     Completed(StorageTree),
     Cancelled,
     Error(String),
+}
+
+#[derive(Debug)]
+pub enum StorageWorkerEvent {
+    DrivesLoaded(Vec<DriveInfo>),
+    DeleteCompleted {
+        tree_gen: u64,
+        node_id: usize,
+        permanent: bool,
+        result: Result<String, String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -461,5 +504,82 @@ mod tests {
         assert_eq!(tree.nodes[0].files, 1);
         assert_eq!(tree.nodes[0].items, 2);
         assert!(tree.nodes[1].removed);
+    }
+
+    fn build_synthetic_file_tree(file_sizes: &[u64]) -> StorageTree {
+        let mut nodes = Vec::with_capacity(1 + file_sizes.len());
+        let children: Vec<usize> = (1..=file_sizes.len()).collect();
+        nodes.push(StorageNode {
+            id: 0,
+            parent: None,
+            name: r"C:\Synth".into(),
+            is_dir: true,
+            size: 0,
+            items: 0,
+            files: 0,
+            folders: 0,
+            modified_unix_secs: 0,
+            ext: String::new(),
+            children,
+            removed: false,
+        });
+        for (idx, &sz) in file_sizes.iter().enumerate() {
+            let ext = if idx % 3 == 0 {
+                ".bin"
+            } else if idx % 3 == 1 {
+                ".log"
+            } else {
+                ""
+            };
+            nodes.push(StorageNode {
+                id: idx + 1,
+                parent: Some(0),
+                name: format!("file_{idx}{ext}"),
+                is_dir: false,
+                size: sz,
+                items: 0,
+                files: 0,
+                folders: 0,
+                modified_unix_secs: idx as i64,
+                ext: ext.to_owned(),
+                children: Vec::new(),
+                removed: false,
+            });
+        }
+        StorageTree {
+            root_path: r"C:\Synth".into(),
+            nodes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn top_files_selection_matches_full_sort_across_boundaries() {
+        for count in [0usize, 3, 4_999, 5_000, 5_500, 12_000] {
+            let sizes: Vec<u64> = (0..count)
+                .map(|i| ((i as u64 * 7919) % 1_000) + if i % 17 == 0 { 10_000 } else { 0 })
+                .collect();
+            let mut tree = build_synthetic_file_tree(&sizes);
+            tree.finalize();
+
+            let mut expected: Vec<usize> = (1..=count).collect();
+            expected.sort_by(|&a, &b| {
+                tree.nodes[b]
+                    .size
+                    .cmp(&tree.nodes[a].size)
+                    .then_with(|| a.cmp(&b))
+            });
+            expected.truncate(5_000);
+
+            assert_eq!(
+                tree.top_files, expected,
+                "top_files mismatch for count={count}"
+            );
+            assert_eq!(tree.nodes[0].files, count as u64);
+            let ext_total_files: u64 = tree.ext_stats.iter().map(|e| e.files).sum();
+            let ext_total_bytes: u64 = tree.ext_stats.iter().map(|e| e.size).sum();
+            assert_eq!(ext_total_files, count as u64);
+            assert_eq!(ext_total_bytes, tree.nodes[0].size);
+        }
     }
 }

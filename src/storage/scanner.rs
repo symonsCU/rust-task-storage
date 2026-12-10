@@ -22,7 +22,9 @@ use crate::platform::win_util::{
     filetime_to_u64, open_in_explorer as win_open_in_explorer, to_wide_null, wide_slice_to_string,
 };
 
-use super::model::{DriveInfo, ScanEvent, ScanProgress, StorageNode, StorageTree};
+use super::model::{
+    DriveInfo, ScanEvent, ScanProgress, StorageNode, StorageTree, StorageWorkerEvent,
+};
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
@@ -96,10 +98,30 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
     drives
 }
 
+#[derive(Clone, Copy)]
+struct NodeRef {
+    worker: u16,
+    local_idx: u32,
+}
+
+const ROOT_REF: NodeRef = NodeRef {
+    worker: u16::MAX,
+    local_idx: 0,
+};
+
+struct WorkerResult {
+    nodes: Vec<StorageNode>,
+    parents: Vec<NodeRef>,
+}
+
 struct WorkQueue {
-    queue: Mutex<VecDeque<(usize, PathBuf)>>,
+    queue: Mutex<VecDeque<(NodeRef, PathBuf)>>,
+    queue_len: AtomicUsize,
     cv: Condvar,
     pending: AtomicUsize,
+    idle_workers: AtomicUsize,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
 }
 
 pub fn spawn_scan(
@@ -129,25 +151,14 @@ pub fn spawn_scan(
                 return;
             }
 
-            let nodes = Arc::new(Mutex::new(vec![StorageNode {
-                id: 0,
-                parent: None,
-                name: display_root.clone(),
-                is_dir: true,
-                size: 0,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 0,
-                ext: String::new(),
-                children: Vec::new(),
-                removed: false,
-            }]));
-
             let wq = Arc::new(WorkQueue {
-                queue: Mutex::new(VecDeque::from([(0usize, PathBuf::from(&display_root))])),
+                queue: Mutex::new(VecDeque::from([(ROOT_REF, PathBuf::from(&display_root))])),
+                queue_len: AtomicUsize::new(1),
                 cv: Condvar::new(),
                 pending: AtomicUsize::new(1),
+                idle_workers: AtomicUsize::new(0),
+                done_mu: Mutex::new(()),
+                done_cv: Condvar::new(),
             });
 
             let files_scanned = Arc::new(AtomicU64::new(0));
@@ -160,8 +171,8 @@ pub fn spawn_scan(
 
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
+                let worker_id = idx as u16;
                 let wq = Arc::clone(&wq);
-                let nodes = Arc::clone(&nodes);
                 let cancel = Arc::clone(&cancel);
                 let files_scanned = Arc::clone(&files_scanned);
                 let folders_scanned = Arc::clone(&folders_scanned);
@@ -171,43 +182,72 @@ pub fn spawn_scan(
                     .name(format!("storage-scan-{idx}"))
                     .spawn(move || {
                         scan_worker(
+                            worker_id,
+                            workers,
                             &wq,
-                            &nodes,
                             &cancel,
                             &files_scanned,
                             &folders_scanned,
                             &bytes_scanned,
-                        );
+                        )
                     });
                 if let Ok(h) = h {
-                    handles.push(h);
+                    handles.push((worker_id, h));
                 }
             }
 
-            // Progress reporter loop while workers are active
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    wq.cv.notify_all();
-                    break;
-                }
-                if wq.pending.load(Ordering::Acquire) == 0 {
-                    wq.cv.notify_all();
-                    break;
-                }
-                let _ = tx.send(ScanEvent::Progress(ScanProgress {
-                    files_scanned: files_scanned.load(Ordering::Relaxed),
-                    folders_scanned: folders_scanned.load(Ordering::Relaxed),
-                    bytes_scanned: bytes_scanned.load(Ordering::Relaxed),
-                    elapsed: started.elapsed(),
-                }));
-                if let Some(r) = &repaint {
-                    r();
-                }
-                std::thread::sleep(Duration::from_millis(120));
-            }
+            let mut worker_results: Vec<Option<WorkerResult>> = (0..workers).map(|_| None).collect();
 
-            for h in handles {
-                let _ = h.join();
+            if handles.is_empty() {
+                // Fallback inline execution if thread spawning failed so pending never hangs
+                worker_results[0] = Some(scan_worker(
+                    0,
+                    1,
+                    &wq,
+                    &cancel,
+                    &files_scanned,
+                    &folders_scanned,
+                    &bytes_scanned,
+                ));
+            } else {
+                // Progress reporter loop while workers are active
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _g = wq.queue.lock();
+                        wq.cv.notify_all();
+                        break;
+                    }
+                    if wq.pending.load(Ordering::Acquire) == 0 {
+                        let _g = wq.queue.lock();
+                        wq.cv.notify_all();
+                        break;
+                    }
+                    let _ = tx.send(ScanEvent::Progress(ScanProgress {
+                        files_scanned: files_scanned.load(Ordering::Relaxed),
+                        folders_scanned: folders_scanned.load(Ordering::Relaxed),
+                        bytes_scanned: bytes_scanned.load(Ordering::Relaxed),
+                        elapsed: started.elapsed(),
+                    }));
+                    if let Some(r) = &repaint {
+                        r();
+                    }
+                    if let Ok(dg) = wq.done_mu.lock() {
+                        if wq.pending.load(Ordering::Acquire) == 0
+                            || cancel.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+                        let _ = wq.done_cv.wait_timeout(dg, Duration::from_millis(120));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+
+                for (worker_id, h) in handles {
+                    if let Ok(res) = h.join() {
+                        worker_results[worker_id as usize] = Some(res);
+                    }
+                }
             }
 
             if cancel.load(Ordering::Relaxed) {
@@ -218,10 +258,59 @@ pub fn spawn_scan(
                 return;
             }
 
-            let raw_nodes = match Arc::try_unwrap(nodes) {
-                Ok(m) => m.into_inner().unwrap_or_default(),
-                Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
-            };
+            let total_children: usize = worker_results
+                .iter()
+                .flatten()
+                .map(|r| r.nodes.len())
+                .sum();
+            let mut raw_nodes = Vec::with_capacity(1 + total_children);
+            raw_nodes.push(StorageNode {
+                id: 0,
+                parent: None,
+                name: display_root.clone(),
+                is_dir: true,
+                size: 0,
+                items: 0,
+                files: 0,
+                folders: 0,
+                modified_unix_secs: 0,
+                ext: String::new(),
+                children: Vec::new(),
+                removed: false,
+            });
+
+            let mut offsets = vec![0usize; workers];
+            let mut cur_offset = 1usize;
+            for (w, res_opt) in worker_results.iter().enumerate() {
+                offsets[w] = cur_offset;
+                if let Some(res) = res_opt {
+                    cur_offset += res.nodes.len();
+                }
+            }
+
+            for (w, res_opt) in worker_results.into_iter().enumerate() {
+                let Some(res) = res_opt else { continue };
+                let base = offsets[w];
+                for (local_i, (mut node, parent_ref)) in
+                    res.nodes.into_iter().zip(res.parents).enumerate()
+                {
+                    let global_id = base + local_i;
+                    let parent_id = if parent_ref.worker == ROOT_REF.worker {
+                        0usize
+                    } else {
+                        offsets[parent_ref.worker as usize] + parent_ref.local_idx as usize
+                    };
+                    node.id = global_id;
+                    node.parent = Some(parent_id);
+                    raw_nodes.push(node);
+                }
+            }
+
+            for id in 1..raw_nodes.len() {
+                if let Some(pid) = raw_nodes[id].parent {
+                    raw_nodes[pid].children.push(id);
+                }
+            }
 
             let mut tree = StorageTree {
                 root_path: display_root,
@@ -242,101 +331,171 @@ pub fn spawn_scan(
 }
 
 fn scan_worker(
+    worker_id: u16,
+    workers_count: usize,
     wq: &WorkQueue,
-    nodes: &Mutex<Vec<StorageNode>>,
     cancel: &AtomicBool,
     files_scanned: &AtomicU64,
     folders_scanned: &AtomicU64,
     bytes_scanned: &AtomicU64,
-) {
+) -> WorkerResult {
+    let mut local_nodes = Vec::new();
+    let mut local_parents = Vec::new();
+    let mut local_stack: Vec<(NodeRef, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(NodeRef, PathBuf)> = Vec::new();
+    let mut pattern_wide: Vec<u16> = Vec::with_capacity(260);
+
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            break;
         }
 
-        let item = {
+        let item = if let Some(it) = local_stack.pop() {
+            it
+        } else {
             let mut guard = match wq.queue.lock() {
                 Ok(g) => g,
-                Err(_) => return,
+                Err(_) => break,
             };
-            loop {
+            let mut marked_idle = false;
+            let found = loop {
                 if cancel.load(Ordering::Relaxed) {
-                    return;
+                    if marked_idle {
+                        wq.idle_workers.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    break None;
                 }
                 if let Some(it) = guard.pop_front() {
-                    break it;
+                    wq.queue_len.fetch_sub(1, Ordering::Relaxed);
+                    if marked_idle {
+                        wq.idle_workers.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    break Some(it);
                 }
                 if wq.pending.load(Ordering::Acquire) == 0 {
-                    return;
+                    if marked_idle {
+                        wq.idle_workers.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    break None;
+                }
+                if !marked_idle {
+                    wq.idle_workers.fetch_add(1, Ordering::Relaxed);
+                    marked_idle = true;
                 }
                 guard = match wq.cv.wait_timeout(guard, Duration::from_millis(50)) {
                     Ok((g, _)) => g,
-                    Err(_) => return,
+                    Err(_) => {
+                        if marked_idle {
+                            wq.idle_workers.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        break None;
+                    }
                 };
+            };
+            match found {
+                Some(it) => it,
+                None => break,
             }
         };
 
-        let (dir_id, dir_path) = item;
-        let (local_children, subdirs, file_cnt, folder_cnt, byte_sum) = scan_single_dir(&dir_path);
+        let (dir_ref, dir_path) = item;
+        subdirs.clear();
+        let (file_cnt, folder_cnt, byte_sum) = scan_single_dir(
+            worker_id,
+            dir_ref,
+            &dir_path,
+            cancel,
+            &mut pattern_wide,
+            &mut local_nodes,
+            &mut local_parents,
+            &mut subdirs,
+        );
 
-        files_scanned.fetch_add(file_cnt, Ordering::Relaxed);
-        folders_scanned.fetch_add(folder_cnt, Ordering::Relaxed);
-        bytes_scanned.fetch_add(byte_sum, Ordering::Relaxed);
+        if file_cnt > 0 {
+            files_scanned.fetch_add(file_cnt, Ordering::Relaxed);
+        }
+        if folder_cnt > 0 {
+            folders_scanned.fetch_add(folder_cnt, Ordering::Relaxed);
+        }
+        if byte_sum > 0 {
+            bytes_scanned.fetch_add(byte_sum, Ordering::Relaxed);
+        }
 
-        if !local_children.is_empty() {
-            let mut new_subdirs = Vec::with_capacity(subdirs.len());
-            if let Ok(mut tree_nodes) = nodes.lock() {
-                let mut child_ids = Vec::with_capacity(local_children.len());
-                for (idx, mut node) in local_children.into_iter().enumerate() {
-                    let id = tree_nodes.len();
-                    node.id = id;
-                    node.parent = Some(dir_id);
-                    if node.is_dir {
-                        if let Some(sub_path) = subdirs.get(idx).and_then(|o| o.as_ref()) {
-                            new_subdirs.push((id, sub_path.clone()));
-                        }
+        if !subdirs.is_empty() {
+            // Increment pending BEFORE exposing any new subdir to shared or local queues.
+            wq.pending.fetch_add(subdirs.len(), Ordering::AcqRel);
+
+            let should_donate = workers_count > 1
+                && subdirs.len() > 1
+                && (wq.idle_workers.load(Ordering::Relaxed) > 0
+                    || wq.queue_len.load(Ordering::Relaxed) < workers_count);
+            if should_donate {
+                let donate_count = subdirs.len() - 1;
+                if let Ok(mut q) = wq.queue.lock() {
+                    for sub in subdirs.drain(..donate_count) {
+                        q.push_back(sub);
                     }
-                    tree_nodes.push(node);
-                    child_ids.push(id);
-                }
-                if let Some(parent) = tree_nodes.get_mut(dir_id) {
-                    parent.children = child_ids;
+                    wq.queue_len.fetch_add(donate_count, Ordering::Relaxed);
+                    drop(q);
+                    wq.cv.notify_all();
                 }
             }
 
-            if !new_subdirs.is_empty() {
-                let added = new_subdirs.len();
-                wq.pending.fetch_add(added, Ordering::AcqRel);
-                if let Ok(mut q) = wq.queue.lock() {
-                    for sub in new_subdirs {
-                        q.push_back(sub);
-                    }
-                }
-                wq.cv.notify_all();
+            for sub in subdirs.drain(..).rev() {
+                local_stack.push(sub);
             }
         }
 
         if wq.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = wq.queue.lock();
             wq.cv.notify_all();
+            let _dg = wq.done_mu.lock();
+            wq.done_cv.notify_all();
         }
+    }
+
+    WorkerResult {
+        nodes: local_nodes,
+        parents: local_parents,
     }
 }
 
-fn scan_single_dir(
-    dir_path: &Path,
-) -> (Vec<StorageNode>, Vec<Option<PathBuf>>, u64, u64, u64) {
-    let mut pattern = dir_path.as_os_str().to_os_string();
-    if !dir_path.to_string_lossy().ends_with('\\') {
-        pattern.push("\\");
+pub(crate) fn extract_lowercase_ext(name: &str) -> String {
+    match Path::new(name).extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let mut out = String::with_capacity(1 + ext.len());
+            out.push('.');
+            out.push_str(ext);
+            out.make_ascii_lowercase();
+            out
+        }
+        None => String::new(),
     }
-    pattern.push("*");
-    let mut wide_pattern: Vec<u16> = pattern.encode_wide().collect();
-    wide_pattern.push(0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_single_dir(
+    worker_id: u16,
+    dir_ref: NodeRef,
+    dir_path: &Path,
+    cancel: &AtomicBool,
+    pattern_wide: &mut Vec<u16>,
+    local_nodes: &mut Vec<StorageNode>,
+    local_parents: &mut Vec<NodeRef>,
+    subdirs: &mut Vec<(NodeRef, PathBuf)>,
+) -> (u64, u64, u64) {
+    pattern_wide.clear();
+    pattern_wide.extend(dir_path.as_os_str().encode_wide());
+    if !pattern_wide.ends_with(&[b'\\' as u16]) {
+        pattern_wide.push(b'\\' as u16);
+    }
+    pattern_wide.push(b'*' as u16);
+    pattern_wide.push(0);
 
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle: HANDLE = unsafe {
         FindFirstFileExW(
-            wide_pattern.as_ptr(),
+            pattern_wide.as_ptr(),
             FindExInfoBasic,
             (&mut data as *mut WIN32_FIND_DATAW).cast(),
             FindExSearchNameMatch,
@@ -346,68 +505,77 @@ fn scan_single_dir(
     };
 
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return (Vec::new(), Vec::new(), 0, 0, 0);
+        return (0, 0, 0);
     }
 
-    let mut children = Vec::new();
-    let mut subdirs = Vec::new();
     let mut file_cnt = 0u64;
     let mut folder_cnt = 0u64;
     let mut byte_sum = 0u64;
+    let mut iter_count = 0u32;
 
     loop {
-        let name = wide_slice_to_string(&data.cFileName);
-        if name != "." && name != ".." {
-            let attrs = data.dwFileAttributes;
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        iter_count = iter_count.wrapping_add(1);
+        if (iter_count & 0xFF) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let c = &data.cFileName;
+        let is_dot = c[0] == b'.' as u16 && c[1] == 0;
+        let is_dotdot = c[0] == b'.' as u16 && c[1] == b'.' as u16 && c[2] == 0;
+        let attrs = data.dwFileAttributes;
+        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+        if !is_dot && !is_dotdot && !is_reparse {
+            let name = wide_slice_to_string(c);
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let modified = filetime_to_unix_secs(data.ftLastWriteTime);
+            let local_idx = local_nodes.len() as u32;
 
-            if !is_reparse {
-                let modified = filetime_to_unix_secs(data.ftLastWriteTime);
-
-                if is_dir {
-                    folder_cnt += 1;
-                    let sub_path = dir_path.join(&name);
-                    children.push(StorageNode {
-                        id: 0,
-                        parent: None,
-                        name,
-                        is_dir: true,
-                        size: 0,
-                        items: 0,
-                        files: 0,
-                        folders: 0,
-                        modified_unix_secs: modified,
-                        ext: String::new(),
-                        children: Vec::new(),
-                        removed: false,
-                    });
-                    subdirs.push(Some(sub_path));
-                } else {
-                    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                    file_cnt += 1;
-                    byte_sum = byte_sum.saturating_add(size);
-                    let ext = Path::new(&name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                        .unwrap_or_default();
-                    children.push(StorageNode {
-                        id: 0,
-                        parent: None,
-                        name,
-                        is_dir: false,
-                        size,
-                        items: 0,
-                        files: 0,
-                        folders: 0,
-                        modified_unix_secs: modified,
-                        ext,
-                        children: Vec::new(),
-                        removed: false,
-                    });
-                    subdirs.push(None);
-                }
+            if is_dir {
+                folder_cnt += 1;
+                let sub_path = dir_path.join(&name);
+                local_nodes.push(StorageNode {
+                    id: 0,
+                    parent: None,
+                    name,
+                    is_dir: true,
+                    size: 0,
+                    items: 0,
+                    files: 0,
+                    folders: 0,
+                    modified_unix_secs: modified,
+                    ext: String::new(),
+                    children: Vec::new(),
+                    removed: false,
+                });
+                local_parents.push(dir_ref);
+                subdirs.push((
+                    NodeRef {
+                        worker: worker_id,
+                        local_idx,
+                    },
+                    sub_path,
+                ));
+            } else {
+                let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                file_cnt += 1;
+                byte_sum = byte_sum.saturating_add(size);
+                let ext = extract_lowercase_ext(&name);
+                local_nodes.push(StorageNode {
+                    id: 0,
+                    parent: None,
+                    name,
+                    is_dir: false,
+                    size,
+                    items: 0,
+                    files: 0,
+                    folders: 0,
+                    modified_unix_secs: modified,
+                    ext,
+                    children: Vec::new(),
+                    removed: false,
+                });
+                local_parents.push(dir_ref);
             }
         }
 
@@ -421,21 +589,124 @@ fn scan_single_dir(
         FindClose(handle);
     }
 
-    (children, subdirs, file_cnt, folder_cnt, byte_sum)
+    (file_cnt, folder_cnt, byte_sum)
+}
+
+fn normalize_win_dos_path(raw: &str) -> Option<(u8, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains('/') {
+        trimmed.replace('/', "\\")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let dos_str = if let Some(rest) = normalized
+        .strip_prefix(r"\\?\")
+        .or_else(|| normalized.strip_prefix(r"\\.\"))
+    {
+        let rb = rest.as_bytes();
+        if rb.len() >= 2
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && (rb.len() == 2 || rb[2] == b'\\')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        normalized.as_str()
+    };
+
+    let bytes = dos_str.as_bytes();
+    if bytes.len() < 2
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes.len() > 2 && bytes[2] != b'\\')
+    {
+        return None;
+    }
+
+    let drive = bytes[0].to_ascii_lowercase();
+    let tail = if dos_str.len() > 2 { &dos_str[2..] } else { "" };
+    let mut segments = Vec::new();
+    for seg in tail.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+        } else {
+            segments.push(seg.to_ascii_lowercase());
+        }
+    }
+    Some((drive, segments))
+}
+
+pub(crate) fn is_critical_windows_path_with_env(
+    path: &Path,
+    system_root: Option<&str>,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    program_data: Option<&str>,
+) -> bool {
+    let raw = path.to_string_lossy();
+    let Some((drive, segments)) = normalize_win_dos_path(&raw) else {
+        return false;
+    };
+
+    // Protect any drive root (e.g., C:\, D:, \\?\E:\, C:\Windows\..)
+    if segments.is_empty() {
+        return true;
+    }
+
+    // Protect standard critical Windows roots & subtrees across any drive letter
+    if matches!(
+        segments[0].as_str(),
+        "windows" | "program files" | "program files (x86)" | "programdata"
+    ) {
+        return true;
+    }
+
+    // Protect Users root only (do NOT block C:\Users\<user>\... personal/temp dirs)
+    if segments.len() == 1 && segments[0] == "users" {
+        return true;
+    }
+
+    // Protect custom/live OS environment locations (exact + subtree on segment boundaries)
+    for env_raw in [system_root, program_files, program_files_x86, program_data]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((env_drive, env_segs)) = normalize_win_dos_path(env_raw) {
+            if !env_segs.is_empty()
+                && drive == env_drive
+                && segments.len() >= env_segs.len()
+                && segments[..env_segs.len()] == env_segs[..]
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 pub fn is_critical_windows_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    let trimmed = lower.trim_end_matches('\\');
-    if trimmed.len() <= 2 && trimmed.ends_with(':') {
-        return true;
-    }
-    trimmed == r"c:\windows"
-        || trimmed.starts_with(r"c:\windows\")
-        || trimmed == r"c:\program files"
-        || trimmed == r"c:\program files (x86)"
-        || trimmed == r"c:\programdata"
-        || trimmed == r"c:\users"
+    let sys_root = std::env::var("SystemRoot").ok();
+    let prog_files = std::env::var("ProgramFiles").ok();
+    let prog_files_x86 = std::env::var("ProgramFiles(x86)").ok();
+    let prog_data = std::env::var("ProgramData").ok();
+    is_critical_windows_path_with_env(
+        path,
+        sys_root.as_deref(),
+        prog_files.as_deref(),
+        prog_files_x86.as_deref(),
+        prog_data.as_deref(),
+    )
 }
 
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
@@ -474,6 +745,74 @@ pub fn delete_permanently(path: &Path, is_dir: bool) -> Result<(), String> {
     res.map_err(|e| format!("Failed to delete {}: {e}", path.display()))
 }
 
+pub fn spawn_enumerate_drives(
+    tx: Sender<StorageWorkerEvent>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let tx_fallback = tx.clone();
+    let repaint_fallback = repaint.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("storage-enum-drives".into())
+        .spawn(move || {
+            let drives = enumerate_drives();
+            let _ = tx.send(StorageWorkerEvent::DrivesLoaded(drives));
+            if let Some(r) = repaint {
+                r();
+            }
+        });
+    if spawn_res.is_err() {
+        let drives = enumerate_drives();
+        let _ = tx_fallback.send(StorageWorkerEvent::DrivesLoaded(drives));
+        if let Some(r) = repaint_fallback {
+            r();
+        }
+    }
+}
+
+pub fn spawn_delete_or_recycle(
+    path: PathBuf,
+    is_dir: bool,
+    permanent: bool,
+    tree_gen: u64,
+    node_id: usize,
+    tx: Sender<StorageWorkerEvent>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let tx_fallback = tx.clone();
+    let repaint_fallback = repaint.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("storage-delete".into())
+        .spawn(move || {
+            let result = if permanent {
+                delete_permanently(&path, is_dir)
+                    .map(|()| format!("Permanently deleted {}.", path.display()))
+            } else {
+                move_to_recycle_bin(&path)
+                    .map(|()| format!("Moved {} to Recycle Bin.", path.display()))
+            };
+            let _ = tx.send(StorageWorkerEvent::DeleteCompleted {
+                tree_gen,
+                node_id,
+                permanent,
+                result,
+            });
+            if let Some(r) = repaint {
+                r();
+            }
+        });
+    if let Err(e) = spawn_res {
+        let _ = tx_fallback.send(StorageWorkerEvent::DeleteCompleted {
+            tree_gen,
+            node_id,
+            permanent,
+            result: Err(format!("Failed to spawn delete worker: {e}")),
+        });
+        if let Some(r) = repaint_fallback {
+            r();
+        }
+    }
+}
+
 pub fn open_in_explorer(path: &Path, is_dir: bool) -> Result<(), String> {
     win_open_in_explorer(path.to_string_lossy().as_ref(), !is_dir)
 }
@@ -489,6 +828,43 @@ fn _unused_close(h: HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    struct TempDirFixture {
+        path: PathBuf,
+    }
+
+    impl TempDirFixture {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut p = std::env::temp_dir();
+            p.push(format!(
+                "rts_scanner_test_{}_{}_{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("create temp fixture dir");
+            Self { path: p }
+        }
+
+        fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(&full, bytes).expect("write fixture file");
+            full
+        }
+    }
+
+    impl Drop for TempDirFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn filetime_to_unix_secs_converts_epoch_and_known_timestamp() {
@@ -508,5 +884,277 @@ mod tests {
             dwHighDateTime: (ticks_2024 >> 32) as u32,
         };
         assert_eq!(filetime_to_unix_secs(ft_2024), unix_2024 as i64);
+    }
+
+    #[test]
+    fn is_critical_windows_path_matrix() {
+        let crit = |p: &str| {
+            is_critical_windows_path_with_env(
+                Path::new(p),
+                Some(r"C:\Windows"),
+                Some(r"C:\Program Files"),
+                Some(r"C:\Program Files (x86)"),
+                Some(r"C:\ProgramData"),
+            )
+        };
+
+        // Drive roots & normalization
+        for root in [
+            r"C:\",
+            r"D:\",
+            "D:",
+            "d:/",
+            r"\\?\C:\",
+            r"\\.\E:\",
+            r"C:\Windows\..",
+        ] {
+            assert!(crit(root), "expected critical drive root: {root}");
+        }
+        for invalid in ["", ":", "windows", "C:relative", r"\\server\share\Windows"] {
+            assert!(!crit(invalid), "expected non-critical invalid/UNC: {invalid}");
+        }
+
+        // Subtrees & drive-agnostic
+        for p in [
+            r"D:\Windows",
+            r"D:\Windows\System32\cmd.exe",
+            r"E:/Program Files/App/x.dll",
+            r"C:\Program Files (x86)\Vendor\lib.dll",
+            r"F:\ProgramData\Package Cache\data.cab",
+            r"\\?\D:\Windows\explorer.exe",
+        ] {
+            assert!(crit(p), "expected critical subtree: {p}");
+        }
+
+        // Segment boundary protection (no false positives)
+        for p in [
+            r"C:\Windows.old",
+            r"C:\Windows.old\Users",
+            r"C:\Windows2\foo.txt",
+            r"C:\Program Files2\app.exe",
+            r"C:\Program Files (x86) Backup\app.exe",
+            r"C:\ProgramDataBackup\cache.bin",
+            r"C:\Users_backup\file.txt",
+        ] {
+            assert!(!crit(p), "false positive on segment boundary: {p}");
+        }
+
+        // Users root vs user subdir
+        for p in [r"C:\Users", r"D:\Users\", "c:/users"] {
+            assert!(crit(p), "expected critical Users root: {p}");
+        }
+        for p in [
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\Downloads\big.iso",
+            r"D:\Users\Bob\AppData\Local\Temp\scratch.txt",
+        ] {
+            assert!(!crit(p), "expected non-critical user subpath: {p}");
+        }
+
+        // Traversal resolution
+        assert!(crit(r"C:\Temp\..\Windows\System32"));
+        assert!(!crit(r"C:\Windows\..\Temp\scratch.txt"));
+
+        // Custom env locations (e.g. D:\WinNT)
+        assert!(is_critical_windows_path_with_env(
+            Path::new(r"D:\WinNT\System32"),
+            Some(r"D:\WinNT"),
+            Some(r"D:\Apps"),
+            None,
+            None,
+        ));
+        assert!(!is_critical_windows_path_with_env(
+            Path::new(r"D:\WinNTBackup\old"),
+            Some(r"D:\WinNT"),
+            Some(r"D:\Apps"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn extract_lowercase_ext_matches_path_extension_semantics() {
+        assert_eq!(extract_lowercase_ext(".gitignore"), "");
+        assert_eq!(extract_lowercase_ext("noext"), "");
+        assert_eq!(extract_lowercase_ext("foo."), ".");
+        assert_eq!(extract_lowercase_ext("ARCHIVE.ZIP"), ".zip");
+        assert_eq!(extract_lowercase_ext(".foo.TAR.GZ"), ".gz");
+    }
+
+    #[test]
+    fn spawn_scan_parallel_tree_consistency_and_cancellation() {
+        let fx = TempDirFixture::new("scan");
+        fx.write_file("a.bin", &[1u8; 100]);
+        fx.write_file("d1/b.txt", &[2u8; 250]);
+        fx.write_file("d1/sub/c.ZIP", &[3u8; 400]);
+        fx.write_file("d2/d.log", &[4u8; 50]);
+        fx.write_file("d3/nested/deep/e.dat", &[5u8; 200]);
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let repainted = Arc::new(AtomicBool::new(false));
+        let rp = Arc::clone(&repainted);
+        spawn_scan(
+            fx.path.to_string_lossy().into_owned(),
+            tx,
+            cancel,
+            Some(Arc::new(move || rp.store(true, Ordering::Relaxed))),
+        );
+
+        let mut completed: Option<StorageTree> = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+            match ev {
+                ScanEvent::Completed(tree) => {
+                    completed = Some(tree);
+                    break;
+                }
+                ScanEvent::Error(e) => panic!("unexpected scan error: {e}"),
+                ScanEvent::Cancelled => panic!("unexpected cancellation"),
+                ScanEvent::Progress(_) => {}
+            }
+        }
+
+        let tree = completed.expect("expected ScanEvent::Completed");
+        assert!(repainted.load(Ordering::Relaxed));
+        assert_eq!(tree.nodes[0].size, 1000);
+        assert_eq!(tree.nodes[0].files, 5);
+        assert_eq!(tree.nodes[0].folders, 6);
+
+        // Verify id == index and bidirectional parent/children links across worker arenas
+        for (idx, node) in tree.nodes.iter().enumerate() {
+            assert_eq!(node.id, idx);
+            if idx == 0 {
+                assert_eq!(node.parent, None);
+            } else {
+                let pid = node.parent.expect("non-root node has parent");
+                assert!(tree.nodes[pid].children.contains(&idx));
+            }
+            for &cid in &node.children {
+                assert_eq!(tree.nodes[cid].parent, Some(idx));
+            }
+        }
+
+        // Pre-cancelled scan must emit ScanEvent::Cancelled promptly
+        let (tx_c, rx_c) = mpsc::channel();
+        let cancel_now = Arc::new(AtomicBool::new(true));
+        spawn_scan(fx.path.to_string_lossy().into_owned(), tx_c, cancel_now, None);
+        let mut saw_cancelled = false;
+        while let Ok(ev) = rx_c.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, ScanEvent::Cancelled) {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected ScanEvent::Cancelled");
+    }
+
+    #[test]
+    fn spawn_enumerate_drives_and_delete_emit_worker_events() {
+        let (tx, rx) = mpsc::channel();
+        let repainted = Arc::new(AtomicBool::new(false));
+        let rp = Arc::clone(&repainted);
+        spawn_enumerate_drives(
+            tx,
+            Some(Arc::new(move || rp.store(true, Ordering::Relaxed))),
+        );
+        let ev = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("DrivesLoaded event");
+        match ev {
+            StorageWorkerEvent::DrivesLoaded(drives) => {
+                assert!(!drives.is_empty(), "expected at least one Windows drive");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(repainted.load(Ordering::Relaxed));
+
+        // Permanent delete of temp file & temp dir, plus error on missing path
+        let fx = TempDirFixture::new("async_del");
+        let file_p = fx.write_file("victim.txt", b"bye");
+        let sub_dir = fx.path.join("subdir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        fx.write_file("subdir/inner.bin", b"1234");
+
+        let (tx, rx) = mpsc::channel();
+        let rp_del = Arc::new(AtomicBool::new(false));
+        let rp_clone = Arc::clone(&rp_del);
+        spawn_delete_or_recycle(
+            file_p.clone(),
+            false,
+            true,
+            42,
+            7,
+            tx.clone(),
+            Some(Arc::new(move || rp_clone.store(true, Ordering::Relaxed))),
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("file delete") {
+            StorageWorkerEvent::DeleteCompleted {
+                tree_gen,
+                node_id,
+                permanent,
+                result,
+            } => {
+                assert_eq!(tree_gen, 42);
+                assert_eq!(node_id, 7);
+                assert!(permanent);
+                assert!(result.is_ok(), "expected Ok, got {result:?}");
+                assert!(!file_p.exists());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rp_del.load(Ordering::Relaxed));
+
+        spawn_delete_or_recycle(sub_dir.clone(), true, true, 43, 8, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("dir delete") {
+            StorageWorkerEvent::DeleteCompleted {
+                tree_gen,
+                node_id,
+                permanent,
+                result,
+            } => {
+                assert_eq!(tree_gen, 43);
+                assert_eq!(node_id, 8);
+                assert!(permanent);
+                assert!(result.is_ok(), "expected Ok, got {result:?}");
+                assert!(!sub_dir.exists());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let missing = fx.path.join("does_not_exist.bin");
+        spawn_delete_or_recycle(missing.clone(), false, true, 44, 9, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("missing err") {
+            StorageWorkerEvent::DeleteCompleted {
+                tree_gen,
+                node_id,
+                permanent,
+                result,
+            } => {
+                assert_eq!(tree_gen, 44);
+                assert_eq!(node_id, 9);
+                assert!(permanent);
+                assert!(result.is_err());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        spawn_delete_or_recycle(missing, false, false, 45, 10, tx, None);
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("missing recycle err")
+        {
+            StorageWorkerEvent::DeleteCompleted {
+                tree_gen,
+                node_id,
+                permanent,
+                result,
+            } => {
+                assert_eq!(tree_gen, 45);
+                assert_eq!(node_id, 10);
+                assert!(!permanent);
+                assert!(result.is_err());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }
