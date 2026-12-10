@@ -1,6 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 
-use rust_task_storage::model::{AppState, RingBuffer};
+use crate::model::{AppState, RingBuffer};
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -223,11 +223,7 @@ fn render_card(
     threshold_y: Option<f32>,
     tooltip: &str,
 ) {
-    let frame = egui::Frame::NONE
-        .fill(Color32::from_rgb(28, 31, 38))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 53, 64)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10));
+    let frame = crate::ui::theme::panel_frame();
 
     let resp = frame
         .show(ui, |ui| {
@@ -236,22 +232,28 @@ fn render_card(
                 ui.label(
                     RichText::new(title)
                         .size(12.0)
-                        .color(Color32::from_rgb(160, 170, 185)),
+                        .color(crate::ui::theme::TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(big_val).size(18.0).strong().color(accent));
+                    ui.label(
+                        RichText::new(big_val)
+                            .monospace()
+                            .size(17.5)
+                            .strong()
+                            .color(accent),
+                    );
                 });
             });
             ui.add_space(2.0);
             ui.label(
                 RichText::new(sub1)
                     .size(11.5)
-                    .color(Color32::from_rgb(215, 222, 232)),
+                    .color(crate::ui::theme::TEXT_PRIMARY),
             );
             ui.label(
                 RichText::new(sub2)
                     .size(11.0)
-                    .color(Color32::from_rgb(145, 155, 170)),
+                    .color(crate::ui::theme::TEXT_MUTED),
             );
             ui.add_space(4.0);
             draw_sparkline(ui, history, max_y, threshold_y, accent);
