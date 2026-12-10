@@ -1,10 +1,11 @@
+pub mod mft;
 pub mod model;
 pub mod programs;
 pub mod scanner;
 
 pub use model::{
-    DriveInfo, ExtStat, InstalledProgram, ProgramEvent, ScanEvent, ScanProgress, StorageNode,
-    StorageTree, StorageWorkerEvent,
+    DriveInfo, ExtStat, InstalledProgram, ProgramEvent, ScanEvent, ScanProgress, ScanSource,
+    StorageNode, StorageTree, StorageWorkerEvent,
 };
 pub use programs::{
     decode_reg_string_value, format_install_date, load_installed_programs, parse_uninstall_command,

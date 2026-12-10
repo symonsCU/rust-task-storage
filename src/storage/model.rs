@@ -54,6 +54,13 @@ pub struct ExtStat {
     pub percent: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScanSource {
+    #[default]
+    DirectoryWalk,
+    NtfsMft,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StorageTree {
     pub root_path: String,
@@ -61,6 +68,7 @@ pub struct StorageTree {
     pub ext_stats: Vec<ExtStat>,
     pub top_files: Vec<usize>,
     pub scan_duration: Duration,
+    pub scan_source: ScanSource,
 }
 
 impl StorageTree {
