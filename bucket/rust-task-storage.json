@@ -1,32 +1,32 @@
 {
-    "version": "0.3.0",
-    "description": "High-performance Windows disk space analyzer and process monitor.",
-    "homepage": "https://github.com/symonsCU/rust-task-storage",
-    "license": "MIT",
-    "architecture": {
-        "64bit": {
-            "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v0.3.0/rust-task-storage-v0.3.0-x86_64-pc-windows-msvc.zip",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
-        }
-    },
-    "bin": [
-        "rust-task-storage.exe",
-        "rts-cli.exe"
-    ],
-    "shortcuts": [
-        [
-            "rust-task-storage.exe",
-            "rust-task-storage"
-        ]
-    ],
-    "checkver": {
-        "github": "https://github.com/symonsCU/rust-task-storage"
-    },
-    "autoupdate": {
-        "architecture": {
-            "64bit": {
-                "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v$version/rust-task-storage-v$version-x86_64-pc-windows-msvc.zip"
-            }
-        }
+  "version": "0.3.0",
+  "description": "High-performance Windows disk space analyzer and process monitor.",
+  "homepage": "https://github.com/symonsCU/rust-task-storage",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v0.3.0/rust-task-storage-v0.3.0-x86_64-pc-windows-msvc.zip",
+      "hash": "53b2757dc91a5c3b28a685fe8f1023990b09c826a46a28cc6ce0fe59a34f6409"
     }
+  },
+  "bin": [
+    "rust-task-storage.exe",
+    "rts-cli.exe"
+  ],
+  "shortcuts": [
+    [
+      "rust-task-storage.exe",
+      "rust-task-storage"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/symonsCU/rust-task-storage"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v$version/rust-task-storage-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    }
+  }
 }
