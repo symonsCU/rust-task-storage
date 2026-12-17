@@ -1,0 +1,463 @@
+mod analyzer;
+mod duplicates;
+mod locks;
+mod modals;
+mod programs;
+mod toolbar;
+mod treemap_pane;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use egui_extras::{Column, TableBuilder};
+
+use crate::storage::model::{
+    DupEvent, DupOptions, DupProgress, DuplicateGroup, FileLockOwner, ProgramEvent, ScanEvent,
+    ScanSource, StorageConfirmAction, StorageConfirmModal, StorageState, StorageSubView,
+    StorageWorkerEvent,
+};
+use crate::storage::scanner;
+
+use super::cards::format_bytes;
+use super::icons::{draw_icon, paint_small_icon, UiIcon};
+use super::theme;
+use super::treemap::{render_treemap, TreemapAction, TreemapCache};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageUiAction {
+    None,
+    JumpToProcessPid(u32),
+    RequestAdminElevation,
+}
+
+pub struct StorageTabController {
+    pub state: StorageState,
+    scan_tx: Sender<ScanEvent>,
+    scan_rx: Receiver<ScanEvent>,
+    prog_tx: Sender<ProgramEvent>,
+    prog_rx: Receiver<ProgramEvent>,
+    worker_tx: Sender<StorageWorkerEvent>,
+    worker_rx: Receiver<StorageWorkerEvent>,
+    dup_tx: Sender<DupEvent>,
+    dup_rx: Receiver<DupEvent>,
+    dup_options: DupOptions,
+    dup_scanning: bool,
+    dup_cancel: Option<Arc<AtomicBool>>,
+    dup_progress: Option<DupProgress>,
+    dup_groups: Vec<DuplicateGroup>,
+    treemap_cache: Option<TreemapCache>,
+    tree_gen: u64,
+    visible_rows: Vec<(usize, usize)>,
+    rows_dirty: bool,
+    last_search: String,
+    drives_requested: bool,
+    split_ratio: f32,
+    lock_target: Option<String>,
+    lock_checking: bool,
+    lock_results: Option<Result<Vec<FileLockOwner>, String>>,
+    pending_action: StorageUiAction,
+}
+
+impl StorageTabController {
+    pub fn new() -> Self {
+        let (scan_tx, scan_rx) = mpsc::channel();
+        let (prog_tx, prog_rx) = mpsc::channel();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (dup_tx, dup_rx) = mpsc::channel();
+        let drives = scanner::enumerate_drives();
+        let selected_path = drives
+            .first()
+            .map(|d| d.root.clone())
+            .unwrap_or_else(|| String::from(r"C:\"));
+        let state = StorageState {
+            drives,
+            selected_path,
+            ..Default::default()
+        };
+        Self {
+            state,
+            scan_tx,
+            scan_rx,
+            prog_tx,
+            prog_rx,
+            worker_tx,
+            worker_rx,
+            dup_tx,
+            dup_rx,
+            dup_options: DupOptions::default(),
+            dup_scanning: false,
+            dup_cancel: None,
+            dup_progress: None,
+            dup_groups: Vec::new(),
+            treemap_cache: None,
+            tree_gen: 0,
+            visible_rows: Vec::new(),
+            rows_dirty: true,
+            last_search: String::new(),
+            drives_requested: true,
+            split_ratio: 0.54,
+            lock_target: None,
+            lock_checking: false,
+            lock_results: None,
+            pending_action: StorageUiAction::None,
+        }
+    }
+
+    pub fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.scan_rx.try_recv() {
+            match ev {
+                ScanEvent::Progress(p) => {
+                    self.state.scan_progress = Some(p);
+                }
+                ScanEvent::Completed(tree) => {
+                    self.state.scanning = false;
+                    self.state.scan_cancel = None;
+                    self.state.scan_progress = None;
+                    self.state.expanded.clear();
+                    self.state.expanded.insert(0);
+                    self.state.selected_node = tree.root_id();
+                    self.state.treemap_root = 0;
+                    self.state.selected_ext = None;
+                    self.state.tree = Some(tree);
+                    self.tree_gen = self.tree_gen.wrapping_add(1);
+                    self.rows_dirty = true;
+                }
+                ScanEvent::Cancelled => {
+                    self.state.scanning = false;
+                    self.state.scan_cancel = None;
+                    self.state.scan_progress = None;
+                    self.state.status_message = Some(("Scan cancelled.".into(), false));
+                }
+                ScanEvent::Error(err) => {
+                    self.state.scanning = false;
+                    self.state.scan_cancel = None;
+                    self.state.scan_progress = None;
+                    self.state.status_message = Some((err, true));
+                }
+            }
+        }
+
+        while let Ok(ev) = self.prog_rx.try_recv() {
+            match ev {
+                ProgramEvent::Loaded(list) => {
+                    self.state.programs = list;
+                    self.state.programs_loaded = true;
+                    self.state.programs_loading = false;
+                }
+                ProgramEvent::UninstallFinished { name, result } => match result {
+                    Ok(()) => {
+                        self.state.status_message =
+                            Some((format!("Uninstaller finished for {name}."), false));
+                    }
+                    Err(e) => {
+                        self.state.status_message = Some((format!("{name}: {e}"), true));
+                    }
+                },
+            }
+        }
+
+        while let Ok(ev) = self.worker_rx.try_recv() {
+            match ev {
+                StorageWorkerEvent::DrivesLoaded(drives) => {
+                    if !drives.is_empty()
+                        && !drives
+                            .iter()
+                            .any(|d| d.root.eq_ignore_ascii_case(&self.state.selected_path))
+                    {
+                        self.state.selected_path = drives[0].root.clone();
+                    }
+                    self.state.drives = drives;
+                }
+                StorageWorkerEvent::DeleteCompleted {
+                    tree_gen,
+                    node_id,
+                    permanent,
+                    result,
+                } => match result {
+                    Ok(msg) => {
+                        if tree_gen == self.tree_gen {
+                            if let Some(tree) = &mut self.state.tree {
+                                if let Some(parent) = tree.nodes.get(node_id).and_then(|n| n.parent)
+                                {
+                                    tree.remove_node(node_id);
+                                    self.state.selected_node = Some(parent);
+                                    self.tree_gen = self.tree_gen.wrapping_add(1);
+                                    self.rows_dirty = true;
+                                }
+                            }
+                        }
+                        self.state.status_message = Some((msg, false));
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some((err, true));
+                        // Automatically probe file locks on delete failure to show blocking PIDs.
+                        if tree_gen == self.tree_gen {
+                            if let Some(tree) = &self.state.tree {
+                                let path = tree.full_path(node_id);
+                                if !permanent || path.exists() {
+                                    self.trigger_lock_check(path, ctx);
+                                }
+                            }
+                        }
+                    }
+                },
+                StorageWorkerEvent::LocksChecked { target, result } => {
+                    self.lock_checking = false;
+                    self.lock_target = Some(target);
+                    self.lock_results = Some(result);
+                }
+                StorageWorkerEvent::DupRecycleCompleted {
+                    tree_gen,
+                    group_hash,
+                    recycled_node_ids,
+                    failed_path,
+                } => {
+                    if tree_gen == self.tree_gen && !recycled_node_ids.is_empty() {
+                        if let Some(tree) = &mut self.state.tree {
+                            for &nid in &recycled_node_ids {
+                                tree.remove_node(nid);
+                            }
+                            self.tree_gen = self.tree_gen.wrapping_add(1);
+                            self.rows_dirty = true;
+                        }
+                    }
+                    let rec_set: std::collections::HashSet<usize> =
+                        recycled_node_ids.iter().copied().collect();
+                    for g in &mut self.dup_groups {
+                        if g.hash_hex == group_hash {
+                            g.files.retain(|f| !rec_set.contains(&f.node_id));
+                        }
+                    }
+                    self.dup_groups.retain(|g| g.files.len() >= 2);
+                    if let Some((path, err)) = failed_path {
+                        self.state.status_message = Some((err, true));
+                        if path.exists() {
+                            self.trigger_lock_check(path, ctx);
+                        }
+                    } else if !recycled_node_ids.is_empty() {
+                        self.state.status_message = Some((
+                            format!("Recycled {} duplicate file(s).", recycled_node_ids.len()),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        while let Ok(ev) = self.dup_rx.try_recv() {
+            match ev {
+                DupEvent::Progress(p) => {
+                    self.dup_progress = Some(p);
+                }
+                DupEvent::Completed(groups) => {
+                    self.dup_scanning = false;
+                    self.dup_cancel = None;
+                    self.dup_progress = None;
+                    self.dup_groups = groups;
+                }
+                DupEvent::Cancelled => {
+                    self.dup_scanning = false;
+                    self.dup_cancel = None;
+                    self.dup_progress = None;
+                    self.state.status_message = Some(("Duplicate scan cancelled.".into(), false));
+                }
+                DupEvent::Error(err) => {
+                    self.dup_scanning = false;
+                    self.dup_cancel = None;
+                    self.dup_progress = None;
+                    self.state.status_message = Some((err, true));
+                }
+            }
+        }
+    }
+
+    fn refresh_drives_async(&mut self, ctx: &egui::Context) {
+        self.drives_requested = true;
+        let ctx_clone = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
+        scanner::spawn_enumerate_drives(self.worker_tx.clone(), Some(repaint));
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.state.scanning {
+            if let Some(cancel) = &self.state.scan_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.state.scan_cancel = Some(Arc::clone(&cancel));
+        self.state.scanning = true;
+        self.state.status_message = None;
+        self.lock_target = None;
+        self.lock_results = None;
+        let ctx_clone = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
+        scanner::spawn_scan(
+            self.state.selected_path.clone(),
+            self.scan_tx.clone(),
+            cancel,
+            Some(repaint),
+        );
+    }
+
+    fn rebuild_visible_rows(&mut self) {
+        if !self.rows_dirty && self.last_search == self.state.search_query {
+            return;
+        }
+        self.rows_dirty = false;
+        self.last_search = self.state.search_query.clone();
+        self.visible_rows.clear();
+
+        let Some(tree) = &self.state.tree else {
+            return;
+        };
+        if tree.nodes.is_empty() {
+            return;
+        }
+
+        let query = self.state.search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            while let Some((nid, depth)) = stack.pop() {
+                let Some(node) = tree.nodes.get(nid) else {
+                    continue;
+                };
+                if node.removed {
+                    continue;
+                }
+                self.visible_rows.push((nid, depth));
+                if node.is_dir && self.state.expanded.contains(&nid) {
+                    for &cid in node.children.iter().rev() {
+                        stack.push((cid, depth + 1));
+                    }
+                }
+            }
+        } else {
+            for node in &tree.nodes {
+                if !node.removed && node.name.to_ascii_lowercase().contains(&query) {
+                    self.visible_rows.push((node.id, 0));
+                    if self.visible_rows.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Backwards-compatible render entrypoint used by existing kittests.
+    pub fn render(&mut self, ui: &mut egui::Ui) {
+        let _ = self.render_tab(ui, false);
+    }
+
+    pub fn show_lock_results_for_test(
+        &mut self,
+        target: impl Into<String>,
+        owners: Vec<FileLockOwner>,
+    ) {
+        self.lock_checking = false;
+        self.lock_target = Some(target.into());
+        self.lock_results = Some(Ok(owners));
+    }
+
+    pub fn show_dup_results_for_test(&mut self, groups: Vec<DuplicateGroup>) {
+        self.dup_scanning = false;
+        self.dup_progress = None;
+        self.dup_groups = groups;
+    }
+
+    pub fn render_tab(&mut self, ui: &mut egui::Ui, is_elevated: bool) -> StorageUiAction {
+        let ctx = ui.ctx().clone();
+        self.pending_action = StorageUiAction::None;
+        self.poll_events(&ctx);
+
+        if !self.drives_requested {
+            self.refresh_drives_async(&ctx);
+        }
+
+        if self.state.sub_view == StorageSubView::InstalledPrograms {
+            self.ensure_programs_loaded(&ctx);
+        }
+
+        // Bottom Status Bar
+        egui::Panel::bottom("storage_status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_HEADER)
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((msg, is_err)) = &self.state.status_message {
+                        let color = if *is_err {
+                            theme::STATUS_ERR
+                        } else {
+                            theme::STATUS_OK
+                        };
+                        ui.label(RichText::new(msg).small().color(color));
+                        ui.separator();
+                    }
+                    if let (Some(tree), Some(sel)) = (&self.state.tree, self.state.selected_node) {
+                        if let Some(node) = tree.nodes.get(sel) {
+                            let path = tree.full_path(sel);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Selected: {} ({} items)  |  {}",
+                                    format_bytes(node.size),
+                                    node.items.max(1),
+                                    path.display()
+                                ))
+                                .small()
+                                .monospace()
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Select a drive or folder and click Scan.")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_BASE)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                self.render_top_bar(ui, &ctx, is_elevated);
+                ui.add_space(6.0);
+                self.render_subview_bar(ui, &ctx);
+                ui.add_space(6.0);
+
+                match self.state.sub_view {
+                    StorageSubView::TreeView | StorageSubView::FileView => {
+                        self.render_analyzer_views(ui, &ctx);
+                    }
+                    StorageSubView::Duplicates => {
+                        self.render_duplicates_view(ui, &ctx);
+                    }
+                    StorageSubView::InstalledPrograms => {
+                        self.render_programs_view(ui, &ctx);
+                    }
+                }
+            });
+
+        self.render_confirm_modal(&ctx);
+        self.pending_action
+    }
+}
+
+impl Default for StorageTabController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
