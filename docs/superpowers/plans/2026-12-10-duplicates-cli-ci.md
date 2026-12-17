@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (`edition = 2021`), `blake3` (`"1"`), `windows-sys` `0.61` (`Win32_Storage_FileSystem::GetFileInformationByHandle`), `eframe`/`egui` `0.37`, `egui_kittest` `0.37`, GitHub Actions (`windows-latest`).
 
-**Spec:** [2026-12-10-duplicates-cli-ci-design.md](file:///<workspace>/docs/superpowers/specs/2026-12-10-duplicates-cli-ci-design.md)
+**Spec:** [2026-12-10-duplicates-cli-ci-design.md](../specs/2026-12-10-duplicates-cli-ci-design.md)
 
 ## Global Constraints
 - `app.manifest` remains `asInvoker` and bound strictly to `rust-task-storage` binary (`build.rs`), leaving `rts-cli` as a standard console executable.

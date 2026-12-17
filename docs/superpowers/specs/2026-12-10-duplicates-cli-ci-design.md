@@ -1,7 +1,7 @@
 # Design Spec: Duplicate File Hunter, Headless CLI (`rts-cli`), and GitHub CI/Releases
 
 Date: 2026-12-10
-Project: `rust-task-storage` (`c:\Users\DemoUser\Desktop\performancemonitor`)
+Project: `rust-task-storage` (`.` / repo root)
 
 ## 1. Intent & Why
 Add two high-leverage software engineering pillars on top of `rust-task-storage` (`v0.2.0`):

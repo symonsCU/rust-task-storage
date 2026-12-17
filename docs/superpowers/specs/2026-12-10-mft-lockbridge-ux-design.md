@@ -1,7 +1,7 @@
 # Design Spec: NTFS `$MFT` Engine, File-Lock Bridge, and Native Win11 UX
 
 Date: 2026-12-10
-Project: `rust-task-storage` (`c:\Users\DemoUser\Desktop\performancemonitor`)
+Project: `rust-task-storage` (`.` / repo root)
 
 ## 1. Intent & Why
 Upgrade `rust-task-storage` from an isolated process monitor + standard directory walker into a portfolio-grade Windows systems engineering utility with authentic native UX:

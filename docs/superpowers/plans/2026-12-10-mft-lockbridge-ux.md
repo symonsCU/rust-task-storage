@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (`edition = 2021`), `eframe`/`egui` `0.37`, `egui_extras` `0.37`, `windows-sys` `0.61` (`Win32_System_Ioctl`, `Win32_System_RestartManager`, `Win32_Storage_FileSystem`), `egui_kittest` `0.37`.
 
-**Spec:** [2026-12-10-mft-lockbridge-ux-design.md](file:///<workspace>/docs/superpowers/specs/2026-12-10-mft-lockbridge-ux-design.md)
+**Spec:** [2026-12-10-mft-lockbridge-ux-design.md](../specs/2026-12-10-mft-lockbridge-ux-design.md)
 
 ## Global Constraints
 - `app.manifest` MUST remain `asInvoker` (no UAC prompt on startup; `cargo test` must stay runnable non-elevated).

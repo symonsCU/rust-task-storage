@@ -1,7 +1,14 @@
 [package]
 name = "rust-task-storage"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
+authors = ["symonsCU"]
+description = "Windows performance monitor, NTFS/disk usage analyzer, and lock/duplicate manager"
+license = "MIT"
+repository = "https://github.com/symonsCU/rust-task-storage"
+readme = "README.md"
+keywords = ["windows", "performance-monitor", "disk-analyzer", "ntfs", "egui"]
+categories = ["command-line-utilities", "os::windows-apis"]
 
 [[bin]]
 name = "rust-task-storage"
