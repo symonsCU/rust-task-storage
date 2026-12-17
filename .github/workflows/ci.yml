@@ -82,11 +82,10 @@ jobs:
             choco install innosetup -y
           }
           iscc "/DMyAppVersion=$ver" "packaging/windows/installer.iss"
-          $built = "packaging/windows/Output/rust-task-storage-setup.exe"
+          $built = "dist/rust-task-storage-$tag-x86_64-setup.exe"
           if (-not (Test-Path $built)) {
-            $built = Get-ChildItem "packaging/windows" -Recurse -Filter "*.exe" | Select-Object -First 1 -ExpandProperty FullName
+            throw "Installer was not generated at $built"
           }
-          Move-Item -Force $built "dist/rust-task-storage-$tag-x86_64-setup.exe"
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
