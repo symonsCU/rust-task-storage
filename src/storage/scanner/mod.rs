@@ -83,7 +83,13 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
-        assert!(rp_del.load(Ordering::Relaxed));
+        for _ in 0..50 {
+            if rp_del.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rp_del.load(Ordering::Acquire));
 
         spawn_delete_or_recycle(sub_dir.clone(), true, true, 43, 8, tx.clone(), None);
         match rx.recv_timeout(Duration::from_secs(5)).expect("dir delete") {
