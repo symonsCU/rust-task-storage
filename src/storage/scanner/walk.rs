@@ -6,95 +6,22 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
     WIN32_FIND_DATAW,
 };
-use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-    SHFILEOPSTRUCTW,
-};
 
-use crate::platform::win_util::{
-    filetime_to_u64, open_in_explorer as win_open_in_explorer, to_wide_null, wide_slice_to_string,
-};
+use crate::platform::win_util::{filetime_to_u64, wide_slice_to_string};
 
-use super::model::{
-    DriveInfo, ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree, StorageWorkerEvent,
-};
+use super::super::model::{ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree};
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
 fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
     let ticks = filetime_to_u64(ft);
     (ticks / 10_000_000) as i64 - WINDOWS_TO_UNIX_EPOCH_SECS
-}
-
-pub fn enumerate_drives() -> Vec<DriveInfo> {
-    // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of available drive letters.
-    let mask = unsafe { GetLogicalDrives() };
-    let mut drives = Vec::new();
-    for i in 0..26u32 {
-        if (mask & (1 << i)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root = format!("{letter}:\\");
-        let wroot = to_wide_null(&root);
-
-        // SAFETY: `wroot` is NUL-terminated UTF-16.
-        let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
-        // 2 = REMOVABLE, 3 = FIXED, 4 = REMOTE
-        let type_str = match dtype {
-            2 => "Removable",
-            3 => "Local Disk",
-            4 => "Network",
-            _ => continue,
-        };
-
-        let mut free_avail = 0u64;
-        let mut total = 0u64;
-        let mut free_total = 0u64;
-        // SAFETY: `wroot` is NUL-terminated UTF-16 and `free_avail`/`total`/`free_total` are valid out-pointers.
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(wroot.as_ptr(), &mut free_avail, &mut total, &mut free_total)
-        };
-        if ok == 0 || total == 0 {
-            continue;
-        }
-
-        let mut label_buf = [0u16; 128];
-        // SAFETY: `wroot` is NUL-terminated UTF-16 and `label_buf` is a 128-element writable `u16` buffer.
-        let vol_ok = unsafe {
-            GetVolumeInformationW(
-                wroot.as_ptr(),
-                label_buf.as_mut_ptr(),
-                label_buf.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        let label = if vol_ok != 0 {
-            wide_slice_to_string(&label_buf)
-        } else {
-            String::new()
-        };
-
-        drives.push(DriveInfo {
-            root,
-            label,
-            drive_type: type_str.to_string(),
-            total_bytes: total,
-            free_bytes: free_avail,
-        });
-    }
-    drives
 }
 
 #[derive(Clone, Copy)]
@@ -295,7 +222,9 @@ fn spawn_scan_impl(
                 Ok(_) => {}
             }
 
-            if let Ok(tree) = super::mft::try_scan_ntfs_mft(&display_root, &cancel, &tx, started) {
+            if let Ok(tree) =
+                crate::storage::mft::try_scan_ntfs_mft(&display_root, &cancel, &tx, started)
+            {
                 let _ = tx.send(ScanEvent::Completed(tree));
                 if let Some(r) = &repaint {
                     r();
@@ -799,292 +728,17 @@ fn scan_single_dir(
     (file_cnt, folder_cnt, byte_sum)
 }
 
-fn normalize_win_dos_path(raw: &str) -> Option<(u8, Vec<String>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let normalized = if trimmed.contains('/') {
-        trimmed.replace('/', "\\")
-    } else {
-        trimmed.to_owned()
-    };
-
-    let is_verbatim = normalized.starts_with(r"\\?\");
-    let dos_str = if let Some(rest) = normalized
-        .strip_prefix(r"\\?\")
-        .or_else(|| normalized.strip_prefix(r"\\.\"))
-    {
-        let rb = rest.as_bytes();
-        if rb.len() >= 2
-            && rb[0].is_ascii_alphabetic()
-            && rb[1] == b':'
-            && (rb.len() == 2 || rb[2] == b'\\')
-        {
-            rest
-        } else {
-            return None;
-        }
-    } else {
-        normalized.as_str()
-    };
-
-    let bytes = dos_str.as_bytes();
-    if bytes.len() < 2
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || (bytes.len() > 2 && bytes[2] != b'\\')
-    {
-        return None;
-    }
-
-    let drive = bytes[0].to_ascii_lowercase();
-    let tail = if dos_str.len() > 2 { &dos_str[2..] } else { "" };
-    let mut segments = Vec::new();
-    for seg in tail.split('\\') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            segments.pop();
-        } else {
-            let cleaned = if is_verbatim {
-                seg
-            } else {
-                seg.trim_end_matches(['.', ' '])
-            };
-            if cleaned.is_empty() {
-                continue;
-            }
-            segments.push(cleaned.to_ascii_lowercase());
-        }
-    }
-    Some((drive, segments))
-}
-
-pub(crate) fn is_critical_windows_path_with_env(
-    path: &Path,
-    system_root: Option<&str>,
-    program_files: Option<&str>,
-    program_files_x86: Option<&str>,
-    program_data: Option<&str>,
-) -> bool {
-    let raw = path.to_string_lossy();
-    let Some((drive, segments)) = normalize_win_dos_path(&raw) else {
-        return false;
-    };
-
-    // Protect any drive root (e.g., C:\, D:, \\?\E:\, C:\Windows\..)
-    if segments.is_empty() {
-        return true;
-    }
-
-    // Protect standard critical Windows roots & subtrees across any drive letter
-    if matches!(
-        segments[0].as_str(),
-        "windows" | "program files" | "program files (x86)" | "programdata"
-    ) {
-        return true;
-    }
-
-    // Protect Users root only (do NOT block C:\Users\<user>\... personal/temp dirs)
-    if segments.len() == 1 && segments[0] == "users" {
-        return true;
-    }
-
-    // Protect custom/live OS environment locations (exact + subtree on segment boundaries)
-    for env_raw in [system_root, program_files, program_files_x86, program_data]
-        .into_iter()
-        .flatten()
-    {
-        if let Some((env_drive, env_segs)) = normalize_win_dos_path(env_raw) {
-            if !env_segs.is_empty()
-                && drive == env_drive
-                && segments.len() >= env_segs.len()
-                && segments[..env_segs.len()] == env_segs[..]
-            {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-pub fn is_critical_windows_path(path: &Path) -> bool {
-    let sys_root = std::env::var("SystemRoot").ok();
-    let prog_files = std::env::var("ProgramFiles").ok();
-    let prog_files_x86 = std::env::var("ProgramFiles(x86)").ok();
-    let prog_data = std::env::var("ProgramData").ok();
-    let check_env = |p: &Path| {
-        is_critical_windows_path_with_env(
-            p,
-            sys_root.as_deref(),
-            prog_files.as_deref(),
-            prog_files_x86.as_deref(),
-            prog_data.as_deref(),
-        )
-    };
-
-    if check_env(path) {
-        return true;
-    }
-
-    let raw = path.to_string_lossy();
-    let Some((drive, segments)) = normalize_win_dos_path(&raw) else {
-        return false;
-    };
-
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return check_env(&canon);
-    }
-
-    let drive_char = (drive as char).to_ascii_uppercase();
-    for prefix_len in (1..=segments.len()).rev() {
-        let mut candidate = PathBuf::from(format!("{drive_char}:\\"));
-        for seg in &segments[..prefix_len] {
-            candidate.push(seg);
-        }
-        if let Ok(mut canon) = std::fs::canonicalize(&candidate) {
-            for seg in &segments[prefix_len..] {
-                canon.push(seg);
-            }
-            return check_env(&canon);
-        }
-    }
-
-    false
-}
-
-pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    wide.push(0); // double-null terminated
-
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: std::ptr::null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: wide.as_ptr(),
-        pTo: std::ptr::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        fAnyOperationsAborted: 0,
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: std::ptr::null(),
-    };
-
-    // SAFETY: `op` is a valid `SHFILEOPSTRUCTW` whose `pFrom` double-NUL-terminated buffer outlives this call.
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc == 0 && op.fAnyOperationsAborted == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "Failed to move {} to Recycle Bin (error code {rc})",
-            path.display()
-        ))
-    }
-}
-
-pub fn delete_permanently(path: &Path, is_dir: bool) -> Result<(), String> {
-    let res = if is_dir {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    res.map_err(|e| format!("Failed to delete {}: {e}", path.display()))
-}
-
-pub fn spawn_enumerate_drives(
-    tx: Sender<StorageWorkerEvent>,
-    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
-    let tx_fallback = tx.clone();
-    let repaint_fallback = repaint.clone();
-    let spawn_res = std::thread::Builder::new()
-        .name("storage-enum-drives".into())
-        .spawn(move || {
-            let drives = enumerate_drives();
-            let _ = tx.send(StorageWorkerEvent::DrivesLoaded(drives));
-            if let Some(r) = repaint {
-                r();
-            }
-        });
-    if spawn_res.is_err() {
-        let drives = enumerate_drives();
-        let _ = tx_fallback.send(StorageWorkerEvent::DrivesLoaded(drives));
-        if let Some(r) = repaint_fallback {
-            r();
-        }
-    }
-}
-
-pub fn spawn_delete_or_recycle(
-    path: PathBuf,
-    is_dir: bool,
-    permanent: bool,
-    tree_gen: u64,
-    node_id: usize,
-    tx: Sender<StorageWorkerEvent>,
-    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
-    let tx_fallback = tx.clone();
-    let repaint_fallback = repaint.clone();
-    let spawn_res = std::thread::Builder::new()
-        .name("storage-delete".into())
-        .spawn(move || {
-            let result = if permanent {
-                delete_permanently(&path, is_dir)
-                    .map(|()| format!("Permanently deleted {}.", path.display()))
-            } else {
-                move_to_recycle_bin(&path)
-                    .map(|()| format!("Moved {} to Recycle Bin.", path.display()))
-            };
-            let _ = tx.send(StorageWorkerEvent::DeleteCompleted {
-                tree_gen,
-                node_id,
-                permanent,
-                result,
-            });
-            if let Some(r) = repaint {
-                r();
-            }
-        });
-    if let Err(e) = spawn_res {
-        let _ = tx_fallback.send(StorageWorkerEvent::DeleteCompleted {
-            tree_gen,
-            node_id,
-            permanent,
-            result: Err(format!("Failed to spawn delete worker: {e}")),
-        });
-        if let Some(r) = repaint_fallback {
-            r();
-        }
-    }
-}
-
-pub fn open_in_explorer(path: &Path, is_dir: bool) -> Result<(), String> {
-    win_open_in_explorer(path.to_string_lossy().as_ref(), !is_dir)
-}
-
-// Keep CloseHandle imported without unused warning if needed later
-#[allow(dead_code)]
-fn _unused_close(h: HANDLE) {
-    // SAFETY: Caller must pass a valid `HANDLE` owned by this helper.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    struct TempDirFixture {
-        path: PathBuf,
+    pub struct TempDirFixture {
+        pub path: PathBuf,
     }
 
     impl TempDirFixture {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let mut p = std::env::temp_dir();
@@ -1099,7 +753,7 @@ mod tests {
             Self { path: p }
         }
 
-        fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        pub fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
             let full = self.path.join(rel);
             if let Some(parent) = full.parent() {
                 std::fs::create_dir_all(parent).expect("create parent");
@@ -1135,126 +789,6 @@ mod tests {
             dwHighDateTime: (ticks_2024 >> 32) as u32,
         };
         assert_eq!(filetime_to_unix_secs(ft_2024), unix_2024 as i64);
-    }
-
-    #[test]
-    fn is_critical_windows_path_matrix() {
-        let crit = |p: &str| {
-            is_critical_windows_path_with_env(
-                Path::new(p),
-                Some(r"C:\Windows"),
-                Some(r"C:\Program Files"),
-                Some(r"C:\Program Files (x86)"),
-                Some(r"C:\ProgramData"),
-            )
-        };
-
-        // Drive roots & normalization
-        for root in [
-            r"C:\",
-            r"D:\",
-            "D:",
-            "d:/",
-            r"\\?\C:\",
-            r"\\.\E:\",
-            r"C:\Windows\..",
-        ] {
-            assert!(crit(root), "expected critical drive root: {root}");
-        }
-        for invalid in ["", ":", "windows", "C:relative", r"\\server\share\Windows"] {
-            assert!(
-                !crit(invalid),
-                "expected non-critical invalid/UNC: {invalid}"
-            );
-        }
-
-        // Subtrees & drive-agnostic
-        for p in [
-            r"D:\Windows",
-            r"D:\Windows\System32\cmd.exe",
-            r"E:/Program Files/App/x.dll",
-            r"C:\Program Files (x86)\Vendor\lib.dll",
-            r"F:\ProgramData\Package Cache\data.cab",
-            r"\\?\D:\Windows\explorer.exe",
-        ] {
-            assert!(crit(p), "expected critical subtree: {p}");
-        }
-
-        // Segment boundary protection (no false positives)
-        for p in [
-            r"C:\Windows.old",
-            r"C:\Windows.old\Users",
-            r"C:\Windows2\foo.txt",
-            r"C:\Program Files2\app.exe",
-            r"C:\Program Files (x86) Backup\app.exe",
-            r"C:\ProgramDataBackup\cache.bin",
-            r"C:\Users_backup\file.txt",
-        ] {
-            assert!(!crit(p), "false positive on segment boundary: {p}");
-        }
-
-        // Users root vs user subdir
-        for p in [r"C:\Users", r"D:\Users\", "c:/users"] {
-            assert!(crit(p), "expected critical Users root: {p}");
-        }
-        for p in [
-            r"C:\Users\Alice",
-            r"C:\Users\Alice\Downloads\big.iso",
-            r"D:\Users\Bob\AppData\Local\Temp\scratch.txt",
-        ] {
-            assert!(!crit(p), "expected non-critical user subpath: {p}");
-        }
-
-        // Traversal resolution
-        assert!(crit(r"C:\Temp\..\Windows\System32"));
-        assert!(!crit(r"C:\Windows\..\Temp\scratch.txt"));
-
-        // Custom env locations (e.g. D:\WinNT)
-        assert!(is_critical_windows_path_with_env(
-            Path::new(r"D:\WinNT\System32"),
-            Some(r"D:\WinNT"),
-            Some(r"D:\Apps"),
-            None,
-            None,
-        ));
-        assert!(!is_critical_windows_path_with_env(
-            Path::new(r"D:\WinNTBackup\old"),
-            Some(r"D:\WinNT"),
-            Some(r"D:\Apps"),
-            None,
-            None,
-        ));
-
-        // Win32 trailing dots & spaces on non-\\?\ DOS paths
-        assert!(crit(r"C:\Windows."));
-        assert!(crit(r"C:\Windows.\System32"));
-        assert!(crit(r"D:\Windows . \System32."));
-        assert!(!crit(r"C:\Windows.old."));
-    }
-
-    #[test]
-    fn is_critical_windows_path_resolves_short_8_3_and_trailing_dot_aliases() {
-        assert!(is_critical_windows_path(Path::new(r"C:\Windows.")));
-        assert!(is_critical_windows_path(Path::new(r"C:\Windows.\System32")));
-
-        if Path::new(r"C:\PROGRA~1").exists() {
-            assert!(is_critical_windows_path(Path::new(r"C:\PROGRA~1")));
-            assert!(is_critical_windows_path(Path::new(
-                r"C:\PROGRA~1\Common Files"
-            )));
-            assert!(is_critical_windows_path(Path::new(
-                r"C:\PROGRA~1\NonExistentSubdir"
-            )));
-        }
-        if Path::new(r"C:\PROGRA~2").exists() {
-            assert!(is_critical_windows_path(Path::new(r"C:\PROGRA~2")));
-        }
-
-        let temp_dir = std::env::temp_dir();
-        assert!(!is_critical_windows_path(&temp_dir));
-        assert!(!is_critical_windows_path(
-            &temp_dir.join("NonExistentChild")
-        ));
     }
 
     #[test]
@@ -1562,128 +1096,6 @@ mod tests {
                 assert_eq!(live_tree.nodes[0].folders, 1);
                 assert_eq!(live_tree.nodes[0].size, 10);
             }
-        }
-    }
-
-    #[test]
-    fn spawn_enumerate_drives_and_delete_emit_worker_events() {
-        let (tx, rx) = mpsc::channel();
-        let repainted = Arc::new(AtomicBool::new(false));
-        let rp = Arc::clone(&repainted);
-        spawn_enumerate_drives(
-            tx,
-            Some(Arc::new(move || rp.store(true, Ordering::Relaxed))),
-        );
-        let ev = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("DrivesLoaded event");
-        match ev {
-            StorageWorkerEvent::DrivesLoaded(drives) => {
-                assert!(!drives.is_empty(), "expected at least one Windows drive");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        for _ in 0..100 {
-            if repainted.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(repainted.load(Ordering::Relaxed));
-
-        // Permanent delete of temp file & temp dir, plus error on missing path
-        let fx = TempDirFixture::new("async_del");
-        let file_p = fx.write_file("victim.txt", b"bye");
-        let sub_dir = fx.path.join("subdir");
-        std::fs::create_dir_all(&sub_dir).unwrap();
-        fx.write_file("subdir/inner.bin", b"1234");
-
-        let (tx, rx) = mpsc::channel();
-        let rp_del = Arc::new(AtomicBool::new(false));
-        let rp_clone = Arc::clone(&rp_del);
-        spawn_delete_or_recycle(
-            file_p.clone(),
-            false,
-            true,
-            42,
-            7,
-            tx.clone(),
-            Some(Arc::new(move || rp_clone.store(true, Ordering::Relaxed))),
-        );
-        match rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("file delete")
-        {
-            StorageWorkerEvent::DeleteCompleted {
-                tree_gen,
-                node_id,
-                permanent,
-                result,
-            } => {
-                assert_eq!(tree_gen, 42);
-                assert_eq!(node_id, 7);
-                assert!(permanent);
-                assert!(result.is_ok(), "expected Ok, got {result:?}");
-                assert!(!file_p.exists());
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert!(rp_del.load(Ordering::Relaxed));
-
-        spawn_delete_or_recycle(sub_dir.clone(), true, true, 43, 8, tx.clone(), None);
-        match rx.recv_timeout(Duration::from_secs(5)).expect("dir delete") {
-            StorageWorkerEvent::DeleteCompleted {
-                tree_gen,
-                node_id,
-                permanent,
-                result,
-            } => {
-                assert_eq!(tree_gen, 43);
-                assert_eq!(node_id, 8);
-                assert!(permanent);
-                assert!(result.is_ok(), "expected Ok, got {result:?}");
-                assert!(!sub_dir.exists());
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        let missing = fx.path.join("does_not_exist.bin");
-        spawn_delete_or_recycle(missing.clone(), false, true, 44, 9, tx.clone(), None);
-        match rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("missing err")
-        {
-            StorageWorkerEvent::DeleteCompleted {
-                tree_gen,
-                node_id,
-                permanent,
-                result,
-            } => {
-                assert_eq!(tree_gen, 44);
-                assert_eq!(node_id, 9);
-                assert!(permanent);
-                assert!(result.is_err());
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        spawn_delete_or_recycle(missing, false, false, 45, 10, tx, None);
-        match rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("missing recycle err")
-        {
-            StorageWorkerEvent::DeleteCompleted {
-                tree_gen,
-                node_id,
-                permanent,
-                result,
-            } => {
-                assert_eq!(tree_gen, 45);
-                assert_eq!(node_id, 10);
-                assert!(!permanent);
-                assert!(result.is_err());
-            }
-            other => panic!("unexpected event: {other:?}"),
         }
     }
 }
