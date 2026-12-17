@@ -72,3 +72,19 @@ fn cli_scan_dups_and_locks_json_work_on_temp_fixture() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_version_prints_package_version() {
+    let exe = env!("CARGO_BIN_EXE_rts-cli");
+    let out = Command::new(exe)
+        .arg("--version")
+        .output()
+        .expect("run rts-cli --version");
+    assert!(out.status.success(), "--version failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "expected version {} in stdout, got: {stdout}",
+        env!("CARGO_PKG_VERSION")
+    );
+}

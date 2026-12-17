@@ -11,14 +11,19 @@ fn main() {
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Performance Monitor")
+            .with_title("rust-task-storage")
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }))
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([840.0, 520.0]),
         ..Default::default()
     };
 
     if let Err(err) = eframe::run_native(
-        "Performance Monitor",
+        "rust-task-storage",
         native_options,
         Box::new(|cc| Ok(Box::new(ui::PerfMonApp::new(cc)))),
     ) {

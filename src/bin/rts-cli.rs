@@ -399,6 +399,10 @@ fn main() {
             print_usage();
             0
         }
+        Some("--version" | "-V") => {
+            println!("rts-cli {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         Some("scan") => cmd_scan(&args[1..]),
         Some("dups") => cmd_dups(&args[1..]),
         Some("locks") => cmd_locks(&args[1..]),

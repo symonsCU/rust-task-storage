@@ -326,6 +326,13 @@ impl eframe::App for PerfMonApp {
                         }
                         ui.add_space(10.0);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
                 });
             });
 
