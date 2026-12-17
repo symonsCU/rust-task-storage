@@ -7,6 +7,8 @@
 
 A native Windows disk space analyzer and process monitor built in Rust. Includes both a GPU-accelerated desktop GUI (`rust-task-storage.exe`) and a scriptable CLI (`rts-cli.exe`).
 
+![Performance Monitor Preview](docs/images/performance-preview.png)
+
 ![Storage Management Preview](docs/images/storage-preview.png)
 
 ## Architecture
