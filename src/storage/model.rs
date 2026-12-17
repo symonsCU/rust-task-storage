@@ -287,7 +287,9 @@ pub fn ext_color_and_desc(ext: &str) -> ([u8; 3], &'static str) {
         "" => ([148, 163, 184], "(No Extension)"),
         ".exe" | ".msi" | ".msix" | ".bat" | ".cmd" => ([59, 130, 246], "Application"),
         ".dll" | ".sys" | ".drv" | ".ocx" => ([234, 179, 8], "System / Library"),
-        ".zip" | ".7z" | ".rar" | ".tar" | ".gz" | ".xz" | ".iso" => ([249, 115, 22], "Archive / Image"),
+        ".zip" | ".7z" | ".rar" | ".tar" | ".gz" | ".xz" | ".iso" => {
+            ([249, 115, 22], "Archive / Image")
+        }
         ".mp4" | ".mkv" | ".avi" | ".mov" | ".wmv" | ".webm" => ([239, 68, 68], "Video"),
         ".mp3" | ".wav" | ".flac" | ".aac" | ".ogg" | ".m4a" => ([236, 72, 153], "Audio"),
         ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp" | ".bmp" | ".svg" | ".psd" => {
@@ -428,7 +430,10 @@ pub struct InstalledProgram {
 
 pub enum ProgramEvent {
     Loaded(Vec<InstalledProgram>),
-    UninstallFinished { name: String, result: Result<(), String> },
+    UninstallFinished {
+        name: String,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

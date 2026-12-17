@@ -34,6 +34,7 @@ fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
 }
 
 pub fn enumerate_drives() -> Vec<DriveInfo> {
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of available drive letters.
     let mask = unsafe { GetLogicalDrives() };
     let mut drives = Vec::new();
     for i in 0..26u32 {
@@ -44,6 +45,7 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
         let root = format!("{letter}:\\");
         let wroot = to_wide_null(&root);
 
+        // SAFETY: `wroot` is NUL-terminated UTF-16.
         let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
         // 2 = REMOVABLE, 3 = FIXED, 4 = REMOTE
         let type_str = match dtype {
@@ -56,19 +58,16 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
         let mut free_avail = 0u64;
         let mut total = 0u64;
         let mut free_total = 0u64;
+        // SAFETY: `wroot` is NUL-terminated UTF-16 and `free_avail`/`total`/`free_total` are valid out-pointers.
         let ok = unsafe {
-            GetDiskFreeSpaceExW(
-                wroot.as_ptr(),
-                &mut free_avail,
-                &mut total,
-                &mut free_total,
-            )
+            GetDiskFreeSpaceExW(wroot.as_ptr(), &mut free_avail, &mut total, &mut free_total)
         };
         if ok == 0 || total == 0 {
             continue;
         }
 
         let mut label_buf = [0u16; 128];
+        // SAFETY: `wroot` is NUL-terminated UTF-16 and `label_buf` is a 128-element writable `u16` buffer.
         let vol_ok = unsafe {
             GetVolumeInformationW(
                 wroot.as_ptr(),
@@ -170,11 +169,7 @@ fn to_win32_long_path(path: &Path) -> PathBuf {
 
     // Absolute DOS path: X:\... -> \\?\X:\...
     let bytes = normalized.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\'
-    {
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         let mut parts: Vec<&str> = Vec::new();
         for seg in normalized[3..].split('\\') {
             if seg.is_empty() || seg == "." {
@@ -362,7 +357,8 @@ fn spawn_scan_impl(
                 }
             }
 
-            let mut worker_results: Vec<Option<WorkerResult>> = (0..workers).map(|_| None).collect();
+            let mut worker_results: Vec<Option<WorkerResult>> =
+                (0..workers).map(|_| None).collect();
 
             if handles.is_empty() {
                 // Fallback inline execution if thread spawning failed so pending never hangs
@@ -399,8 +395,7 @@ fn spawn_scan_impl(
                         r();
                     }
                     if let Ok(dg) = wq.done_mu.lock() {
-                        if wq.pending.load(Ordering::Acquire) == 0
-                            || cancel.load(Ordering::Relaxed)
+                        if wq.pending.load(Ordering::Acquire) == 0 || cancel.load(Ordering::Relaxed)
                         {
                             continue;
                         }
@@ -425,11 +420,8 @@ fn spawn_scan_impl(
                 return;
             }
 
-            let total_children: usize = worker_results
-                .iter()
-                .flatten()
-                .map(|r| r.nodes.len())
-                .sum();
+            let total_children: usize =
+                worker_results.iter().flatten().map(|r| r.nodes.len()).sum();
             let mut raw_nodes = Vec::with_capacity(1 + total_children);
             raw_nodes.push(StorageNode {
                 id: 0,
@@ -703,7 +695,9 @@ fn scan_single_dir(
 ) -> (u64, u64, u64) {
     populate_find_pattern(dir_path, cwd, cwd_wide_len, pattern_wide);
 
+    // SAFETY: `WIN32_FIND_DATAW` is a plain C struct where all-zeroes is a valid initial state.
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `pattern_wide` is NUL-terminated UTF-16 and `data` is a valid writable `WIN32_FIND_DATAW`.
     let handle: HANDLE = unsafe {
         FindFirstFileExW(
             pattern_wide.as_ptr(),
@@ -790,12 +784,14 @@ fn scan_single_dir(
             }
         }
 
+        // SAFETY: `handle` is a valid open find handle from `FindFirstFileExW` and `data` is writable.
         let has_next = unsafe { FindNextFileW(handle, &mut data) };
         if has_next == 0 {
             break;
         }
     }
 
+    // SAFETY: `handle` is a valid open find handle owned by this function.
     unsafe {
         FindClose(handle);
     }
@@ -976,6 +972,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
         lpszProgressTitle: std::ptr::null(),
     };
 
+    // SAFETY: `op` is a valid `SHFILEOPSTRUCTW` whose `pFrom` double-NUL-terminated buffer outlives this call.
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc == 0 && op.fAnyOperationsAborted == 0 {
         Ok(())
@@ -1071,6 +1068,7 @@ pub fn open_in_explorer(path: &Path, is_dir: bool) -> Result<(), String> {
 // Keep CloseHandle imported without unused warning if needed later
 #[allow(dead_code)]
 fn _unused_close(h: HANDLE) {
+    // SAFETY: Caller must pass a valid `HANDLE` owned by this helper.
     unsafe {
         let _ = CloseHandle(h);
     }
@@ -1164,7 +1162,10 @@ mod tests {
             assert!(crit(root), "expected critical drive root: {root}");
         }
         for invalid in ["", ":", "windows", "C:relative", r"\\server\share\Windows"] {
-            assert!(!crit(invalid), "expected non-critical invalid/UNC: {invalid}");
+            assert!(
+                !crit(invalid),
+                "expected non-critical invalid/UNC: {invalid}"
+            );
         }
 
         // Subtrees & drive-agnostic
@@ -1251,7 +1252,9 @@ mod tests {
 
         let temp_dir = std::env::temp_dir();
         assert!(!is_critical_windows_path(&temp_dir));
-        assert!(!is_critical_windows_path(&temp_dir.join("NonExistentChild")));
+        assert!(!is_critical_windows_path(
+            &temp_dir.join("NonExistentChild")
+        ));
     }
 
     #[test]
@@ -1325,7 +1328,12 @@ mod tests {
         // Pre-cancelled scan must emit ScanEvent::Cancelled promptly
         let (tx_c, rx_c) = mpsc::channel();
         let cancel_now = Arc::new(AtomicBool::new(true));
-        spawn_scan(fx.path.to_string_lossy().into_owned(), tx_c, cancel_now, None);
+        spawn_scan(
+            fx.path.to_string_lossy().into_owned(),
+            tx_c,
+            cancel_now,
+            None,
+        );
         let mut saw_cancelled = false;
         while let Ok(ev) = rx_c.recv_timeout(Duration::from_secs(5)) {
             if matches!(ev, ScanEvent::Cancelled) {
@@ -1406,7 +1414,10 @@ mod tests {
             }
         }
         let tree = completed.expect("expected ScanEvent::Completed for deep tree");
-        assert_eq!(tree.nodes[0].files, 1, "expected 1 deep file beyond MAX_PATH");
+        assert_eq!(
+            tree.nodes[0].files, 1,
+            "expected 1 deep file beyond MAX_PATH"
+        );
         assert_eq!(
             tree.nodes[0].size,
             payload.len() as u64,
@@ -1469,11 +1480,10 @@ mod tests {
             .expect("metadata for deep relative file");
         assert!(!file_meta.is_dir());
 
-        assert!(resolve_scan_root_metadata(
-            Path::new("nonexistent_relative_dir"),
-            Some(&deep_cwd)
-        )
-        .is_err());
+        assert!(
+            resolve_scan_root_metadata(Path::new("nonexistent_relative_dir"), Some(&deep_cwd))
+                .is_err()
+        );
 
         let cwd_wide_len = deep_cwd.as_os_str().encode_wide().count();
         let mut pattern_wide = Vec::new();
@@ -1600,7 +1610,10 @@ mod tests {
             tx.clone(),
             Some(Arc::new(move || rp_clone.store(true, Ordering::Relaxed))),
         );
-        match rx.recv_timeout(Duration::from_secs(5)).expect("file delete") {
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("file delete")
+        {
             StorageWorkerEvent::DeleteCompleted {
                 tree_gen,
                 node_id,
@@ -1636,7 +1649,10 @@ mod tests {
 
         let missing = fx.path.join("does_not_exist.bin");
         spawn_delete_or_recycle(missing.clone(), false, true, 44, 9, tx.clone(), None);
-        match rx.recv_timeout(Duration::from_secs(5)).expect("missing err") {
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("missing err")
+        {
             StorageWorkerEvent::DeleteCompleted {
                 tree_gen,
                 node_id,

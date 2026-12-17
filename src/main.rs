@@ -34,7 +34,13 @@ fn show_startup_error(msg: &str) {
         .chain(std::iter::once(0))
         .collect();
     let body: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `body` and `title` are NUL-terminated UTF-16 buffers valid for the duration of `MessageBoxW`.
     unsafe {
-        MessageBoxW(null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }

@@ -31,26 +31,31 @@ pub struct MemoryStats {
 }
 
 pub fn query_memory_stats() -> MemoryStats {
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct where all-zeroes is a valid initial state.
     let mut ms: MEMORYSTATUSEX = unsafe { zeroed() };
     ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     let mut out = MemoryStats::default();
+    // SAFETY: `ms.dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()` and `&mut ms` is valid.
     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
         out.phys_total_bytes = ms.ullTotalPhys;
         out.phys_used_bytes = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
         if ms.ullTotalPhys > 0 {
-            out.phys_used_pct =
-                ((out.phys_used_bytes as f64 / ms.ullTotalPhys as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            out.phys_used_pct = ((out.phys_used_bytes as f64 / ms.ullTotalPhys as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32;
         }
     }
 
+    // SAFETY: `PERFORMANCE_INFORMATION` is a plain C struct where all-zeroes is a valid initial state.
     let mut pi: PERFORMANCE_INFORMATION = unsafe { zeroed() };
     pi.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: `pi.cb` is initialized to `size_of::<PERFORMANCE_INFORMATION>()` and `&mut pi` is valid.
     if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
         let page = pi.PageSize as u64;
         out.commit_used_bytes = (pi.CommitTotal as u64).saturating_mul(page);
         out.commit_limit_bytes = (pi.CommitLimit as u64).saturating_mul(page);
         if out.commit_limit_bytes > 0 {
-            out.commit_pct = ((out.commit_used_bytes as f64 / out.commit_limit_bytes as f64) * 100.0)
+            out.commit_pct = ((out.commit_used_bytes as f64 / out.commit_limit_bytes as f64)
+                * 100.0)
                 .clamp(0.0, 100.0) as f32;
         }
     }
@@ -61,12 +66,14 @@ pub fn query_memory_stats() -> MemoryStats {
 /// (`HardwareInterface != 0 && FilterInterface == 0`), avoiding WSL vSwitch and WAN Miniport double-counting.
 pub fn query_physical_net_octets() -> Option<(u64, u64)> {
     let mut table: *mut MIB_IF_TABLE2 = null_mut();
+    // SAFETY: `&mut table` is a valid out-pointer for `GetIfTable2Ex`.
     if unsafe { GetIfTable2Ex(MibIfTableNormal, &mut table) } != 0 || table.is_null() {
         return None;
     }
 
     let mut rx = 0u64;
     let mut tx = 0u64;
+    // SAFETY: `table` is non-null from `GetIfTable2Ex`, `NumEntries` bounds `Table`, and `FreeMibTable` frees it.
     unsafe {
         let count = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
@@ -111,6 +118,7 @@ struct EnumState {
 }
 
 fn read_class_name(hwnd: HWND, buf: &mut [u16; 64]) -> String {
+    // SAFETY: `hwnd` is a valid window handle from `EnumWindows` and `buf` has 64 `u16` elements.
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     if len > 0 {
         wide_slice_to_string(&buf[..len as usize])
@@ -120,11 +128,13 @@ fn read_class_name(hwnd: HWND, buf: &mut [u16; 64]) -> String {
 }
 
 fn read_window_title(hwnd: HWND) -> Option<Box<str>> {
+    // SAFETY: `hwnd` is a valid window handle.
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return None;
     }
     let mut buf = vec![0u16; (len as usize).min(128) + 1];
+    // SAFETY: `hwnd` is a valid window handle and `buf` has `buf.len()` `u16` elements.
     let read = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     if read <= 0 {
         None
@@ -189,7 +199,11 @@ unsafe extern "system" fn enum_top_window(hwnd: HWND, lparam: LPARAM) -> i32 {
     // to the hosted CoreWindow child PID instead of ApplicationFrameHost.exe.
     if class_name == "ApplicationFrameWindow" {
         let mut core_pid = 0u32;
-        EnumChildWindows(hwnd, Some(find_core_window_pid), (&mut core_pid as *mut u32) as LPARAM);
+        EnumChildWindows(
+            hwnd,
+            Some(find_core_window_pid),
+            (&mut core_pid as *mut u32) as LPARAM,
+        );
         if core_pid != 0 {
             pid = core_pid;
         }
@@ -221,15 +235,25 @@ pub fn query_window_snapshot() -> WindowSnapshot {
         class_buf: [0u16; 64],
     };
 
+    // SAFETY: `state` outlives `EnumWindows`, which synchronously invokes `enum_top_window` with `&mut state`.
     unsafe {
-        EnumWindows(Some(enum_top_window), (&mut state as *mut EnumState) as LPARAM);
+        EnumWindows(
+            Some(enum_top_window),
+            (&mut state as *mut EnumState) as LPARAM,
+        );
     }
 
+    // SAFETY: `GetForegroundWindow` takes no pointers and returns the foreground `HWND` or null.
     let fg = unsafe { GetForegroundWindow() };
     let foreground_pid = if !fg.is_null() {
         let mut fg_pid = 0u32;
+        // SAFETY: `fg` is non-null and `&mut fg_pid` is a valid out-pointer.
         unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
-        if fg_pid != 0 { Some(fg_pid) } else { None }
+        if fg_pid != 0 {
+            Some(fg_pid)
+        } else {
+            None
+        }
     } else {
         None
     };

@@ -113,7 +113,9 @@ fn live_telemetry_and_toctou_smoke() {
         pid: child_pid,
         create_time_100ns: child_sample.create_time_100ns,
     };
-    let _ = sampler.cmd_tx.send(SamplerCmd::SelectProcess(Some(right_key)));
+    let _ = sampler
+        .cmd_tx
+        .send(SamplerCmd::SelectProcess(Some(right_key)));
     let _ = sampler
         .cmd_tx
         .send(SamplerCmd::ExecuteAction(ProcessAction::ToggleEcoMode {
@@ -125,7 +127,10 @@ fn live_telemetry_and_toctou_smoke() {
         .recv_timeout(Duration::from_secs(3))
         .expect("expected EcoMode ActionOutcome");
     assert!(
-        matches!(eco_outcome, ActionOutcome::Success(_) | ActionOutcome::PartialEcoModeError(_)),
+        matches!(
+            eco_outcome,
+            ActionOutcome::Success(_) | ActionOutcome::PartialEcoModeError(_)
+        ),
         "expected Success/PartialEcoModeError toggling EcoMode, got {eco_outcome:?}"
     );
     std::thread::sleep(Duration::from_millis(200));

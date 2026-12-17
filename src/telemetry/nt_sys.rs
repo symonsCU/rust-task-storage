@@ -142,6 +142,7 @@ pub fn query_all_processes(scratch: &mut Vec<u64>) -> Result<Vec<RawProcessSampl
     loop {
         let mut ret_len: u32 = 0;
         let byte_len = (scratch.len() * size_of::<u64>()) as u32;
+        // SAFETY: `scratch` is an aligned `u64` buffer of `byte_len` bytes and `ret_len` is a valid out-pointer.
         let status = unsafe {
             NtQuerySystemInformation(
                 SYSTEM_PROCESS_INFORMATION_CLASS,
@@ -167,9 +168,9 @@ pub fn query_all_processes(scratch: &mut Vec<u64>) -> Result<Vec<RawProcessSampl
             scratch.len() * 8
         };
 
-        let bytes = unsafe {
-            std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), valid_bytes)
-        };
+        // SAFETY: `scratch` is valid for `valid_bytes <= scratch.len() * 8` bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), valid_bytes) };
 
         return Ok(parse_process_buffer(bytes));
     }
@@ -180,8 +181,14 @@ fn parse_process_buffer(bytes: &[u8]) -> Vec<RawProcessSample> {
     let mut offset = 0usize;
 
     while offset + size_of::<SystemProcessInformationEx>() <= bytes.len() {
+        // SAFETY: Loop condition guarantees `offset + size_of::<SystemProcessInformationEx>() <= bytes.len()`.
         let info = unsafe {
-            std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<SystemProcessInformationEx>())
+            std::ptr::read_unaligned(
+                bytes
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<SystemProcessInformationEx>(),
+            )
         };
 
         let pid = info.unique_process_id as u32;
@@ -195,6 +202,7 @@ fn parse_process_buffer(bytes: &[u8]) -> Vec<RawProcessSample> {
             let start = bytes.as_ptr() as usize;
             let end = start + bytes.len();
             if buf_ptr >= start && buf_ptr + char_len * 2 <= end {
+                // SAFETY: Bounds check above guarantees `Buffer` lies within `bytes` for `char_len` UTF-16 code units.
                 let slice = unsafe { std::slice::from_raw_parts(info.image_name.Buffer, char_len) };
                 wide_slice_to_string(slice).into_boxed_str()
             } else {
@@ -211,7 +219,8 @@ fn parse_process_buffer(bytes: &[u8]) -> Vec<RawProcessSample> {
             ppid,
             session_id: info.session_id,
             create_time_100ns: info.create_time.max(0) as u64,
-            cpu_time_100ns: (info.kernel_time.max(0) as u64).saturating_add(info.user_time.max(0) as u64),
+            cpu_time_100ns: (info.kernel_time.max(0) as u64)
+                .saturating_add(info.user_time.max(0) as u64),
             working_set_bytes: info.working_set_size as u64,
             private_ws_bytes: info.working_set_private_size.max(0) as u64,
             commit_bytes: info.private_page_count as u64,
@@ -245,6 +254,7 @@ pub fn query_process_image_path_nt(pid: u32) -> Option<String> {
         },
     };
     let mut ret_len = 0u32;
+    // SAFETY: `info` is a valid `SystemProcessIdInfo` and `ret_len` is a valid out-pointer.
     let status = unsafe {
         NtQuerySystemInformation(
             SYSTEM_PROCESS_ID_INFORMATION_CLASS,
@@ -262,6 +272,7 @@ pub fn query_process_image_path_nt(pid: u32) -> Option<String> {
     info.image_name.Buffer = buf.as_mut_ptr();
     info.image_name.MaximumLength = (u16_cap * 2) as u16;
 
+    // SAFETY: `info.image_name.Buffer` points to `buf` which has capacity `u16_cap` `u16` elements.
     let status2 = unsafe {
         NtQuerySystemInformation(
             SYSTEM_PROCESS_ID_INFORMATION_CLASS,
@@ -290,6 +301,7 @@ pub fn query_system_cpu_times() -> SysCpuTimes {
 }
 
 fn query_cpu_times_ex() -> Option<SysCpuTimes> {
+    // SAFETY: `GetActiveProcessorGroupCount` takes no pointers and returns the active group count.
     let groups = unsafe { GetActiveProcessorGroupCount() }.max(1);
     let mut totals = SysCpuTimes::default();
     let mut buf: Vec<SystemProcessorPerformanceInfoEx> = Vec::with_capacity(64);
@@ -299,6 +311,7 @@ fn query_cpu_times_ex() -> Option<SysCpuTimes> {
         loop {
             buf.resize(cap, SystemProcessorPerformanceInfoEx::default());
             let mut ret_len = 0u32;
+            // SAFETY: `group` is a valid `u16` input and `buf` is a writable `SystemProcessorPerformanceInfoEx` slice.
             let status = unsafe {
                 NtQuerySystemInformationEx(
                     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_EX_CLASS,
@@ -322,7 +335,9 @@ fn query_cpu_times_ex() -> Option<SysCpuTimes> {
                 totals.kernel = totals.kernel.saturating_add(item.kernel_time.max(0) as u64);
                 totals.user = totals.user.saturating_add(item.user_time.max(0) as u64);
                 totals.dpc = totals.dpc.saturating_add(item.dpc_time.max(0) as u64);
-                totals.interrupt = totals.interrupt.saturating_add(item.interrupt_time.max(0) as u64);
+                totals.interrupt = totals
+                    .interrupt
+                    .saturating_add(item.interrupt_time.max(0) as u64);
             }
             totals.logical_cpus = totals.logical_cpus.saturating_add(count as u32);
             break;
@@ -339,6 +354,7 @@ fn query_cpu_times_ex() -> Option<SysCpuTimes> {
 fn query_cpu_times_legacy() -> Option<SysCpuTimes> {
     let mut buf = vec![SystemProcessorPerformanceInfo::default(); 64];
     let mut ret_len = 0u32;
+    // SAFETY: `buf` is a writable slice of 64 `SystemProcessorPerformanceInfo` structs and `ret_len` is valid.
     let status = unsafe {
         NtQuerySystemInformation(
             SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS,
@@ -363,13 +379,17 @@ fn query_cpu_times_legacy() -> Option<SysCpuTimes> {
         totals.kernel = totals.kernel.saturating_add(item.kernel_time.max(0) as u64);
         totals.user = totals.user.saturating_add(item.user_time.max(0) as u64);
         totals.dpc = totals.dpc.saturating_add(item.dpc_time.max(0) as u64);
-        totals.interrupt = totals.interrupt.saturating_add(item.interrupt_time.max(0) as u64);
+        totals.interrupt = totals
+            .interrupt
+            .saturating_add(item.interrupt_time.max(0) as u64);
     }
     Some(totals)
 }
 
 fn query_cpu_times_win32() -> SysCpuTimes {
+    // SAFETY: `FILETIME` is a plain C struct where all-zeroes is a valid initial state.
     let (mut idle, mut kernel, mut user) = unsafe { (zeroed(), zeroed(), zeroed()) };
+    // SAFETY: `idle`, `kernel`, and `user` are valid `FILETIME` out-pointers.
     let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
     if ok == 0 {
         return SysCpuTimes {

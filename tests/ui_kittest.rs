@@ -222,7 +222,9 @@ fn storage_duplicates_subtab_renders_controls_and_groups() {
 
     assert!(harness.query_by_label("Find Duplicates").is_some());
     assert!(harness.query_by_label("Include System Folders").is_some());
-    assert!(harness.query_by_label("Recycle Extras (Keep Newest)").is_some());
+    assert!(harness
+        .query_by_label("Recycle Extras (Keep Newest)")
+        .is_some());
 
     harness.get_by_label("Recycle Extras (Keep Newest)").click();
     harness.run();

@@ -334,7 +334,10 @@ impl eframe::App for PerfMonApp {
                 storage::StorageUiAction::None => {}
                 storage::StorageUiAction::JumpToProcessPid(pid) => self.jump_to_pid(pid, now),
                 storage::StorageUiAction::RequestAdminElevation => {
-                    let _ = self.sampler.cmd_tx.send(SamplerCmd::RestartAsAdmin(self.hwnd));
+                    let _ = self
+                        .sampler
+                        .cmd_tx
+                        .send(SamplerCmd::RestartAsAdmin(self.hwnd));
                 }
             }
             return;
@@ -393,16 +396,16 @@ impl eframe::App for PerfMonApp {
 
                         for (ms, lbl) in [(2000u64, "2s"), (1000u64, "1s")] {
                             if ui
-                                .selectable_label(!self.state.paused && self.state.interval_ms == ms, lbl)
+                                .selectable_label(
+                                    !self.state.paused && self.state.interval_ms == ms,
+                                    lbl,
+                                )
                                 .clicked()
                             {
                                 self.state.paused = false;
                                 self.state.interval_ms = ms;
                                 let _ = self.sampler.cmd_tx.send(SamplerCmd::SetPaused(false));
-                                let _ = self
-                                    .sampler
-                                    .cmd_tx
-                                    .send(SamplerCmd::SetIntervalMs(ms));
+                                let _ = self.sampler.cmd_tx.send(SamplerCmd::SetIntervalMs(ms));
                             }
                         }
 
@@ -458,11 +461,20 @@ impl eframe::App for PerfMonApp {
             .show(ui, |ui| {
                 if let Some(toast) = self.state.toast.clone() {
                     let (bg, border) = if toast.is_error {
-                        (Color32::from_rgb(69, 24, 28), Color32::from_rgb(220, 38, 38))
+                        (
+                            Color32::from_rgb(69, 24, 28),
+                            Color32::from_rgb(220, 38, 38),
+                        )
                     } else if toast.is_warning {
-                        (Color32::from_rgb(66, 46, 18), Color32::from_rgb(217, 119, 6))
+                        (
+                            Color32::from_rgb(66, 46, 18),
+                            Color32::from_rgb(217, 119, 6),
+                        )
                     } else {
-                        (Color32::from_rgb(20, 56, 38), Color32::from_rgb(22, 163, 74))
+                        (
+                            Color32::from_rgb(20, 56, 38),
+                            Color32::from_rgb(22, 163, 74),
+                        )
                     };
                     egui::Frame::NONE
                         .fill(bg)
@@ -472,7 +484,8 @@ impl eframe::App for PerfMonApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&toast.message).color(Color32::WHITE));
-                                if toast.show_admin_btn && ui.small_button("Restart as Admin").clicked()
+                                if toast.show_admin_btn
+                                    && ui.small_button("Restart as Admin").clicked()
                                 {
                                     let _ = self
                                         .sampler
@@ -546,6 +559,7 @@ fn apply_win11_dwm_chrome(hwnd: isize) {
     }
     let dark: i32 = 1;
     let round: i32 = DWMWCP_ROUND;
+    // SAFETY: `hwnd` is non-zero; `dark` and `round` are valid `i32` values matching `size_of::<i32>()`.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd as windows_sys::Win32::Foundation::HWND,

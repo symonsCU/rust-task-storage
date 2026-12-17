@@ -82,11 +82,7 @@ pub fn ema(prev: f32, current: f32, alpha: f32) -> f32 {
 }
 
 /// Computes transparent 0-100 sluggishness score, flags, and human-readable reasons.
-pub fn score_process(
-    entry: &mut ProcessEntry,
-    vitals: &SystemVitals,
-    is_foreground: bool,
-) {
+pub fn score_process(entry: &mut ProcessEntry, vitals: &SystemVitals, is_foreground: bool) {
     let mut flags = CulpritFlags::default();
     let mut reasons = Vec::new();
     let mut score = 0.0f32;
@@ -219,10 +215,7 @@ pub fn diagnose_pulse(vitals: &SystemVitals, processes: &[ProcessEntry]) -> Puls
     let disk_active = vitals.disk_active_pct.unwrap_or(0.0);
     let disk_ms = vitals.disk_avg_ms.unwrap_or(0.0);
     if disk_active >= 85.0 || disk_ms >= 25.0 {
-        let top = vitals
-            .top_disk_name
-            .as_deref()
-            .unwrap_or("background I/O");
+        let top = vitals.top_disk_name.as_deref().unwrap_or("background I/O");
         return PulseDiagnosis {
             severity: PulseSeverity::Sluggish,
             headline: format!(
@@ -422,7 +415,12 @@ fn summarize_group(
     processes: &[ProcessEntry],
 ) -> ProcessGroup {
     let lead_idx = root_key
-        .and_then(|rk| member_indices.iter().copied().find(|&i| processes[i].key == rk))
+        .and_then(|rk| {
+            member_indices
+                .iter()
+                .copied()
+                .find(|&i| processes[i].key == rk)
+        })
         .unwrap_or(member_indices[0]);
     let display_name = processes[lead_idx].name.clone();
 
@@ -542,7 +540,10 @@ mod tests {
         let groups = build_process_groups(&[explorer, app_a, stale_child, hung_child]);
         // explorer stays separate from app_a; stale_child stays separate; app_a + hung_child group together
         assert_eq!(groups.len(), 3);
-        let app_group = groups.iter().find(|g| g.display_name.as_ref() == "app_a.exe").unwrap();
+        let app_group = groups
+            .iter()
+            .find(|g| g.display_name.as_ref() == "app_a.exe")
+            .unwrap();
         assert_eq!(app_group.children.len(), 2);
         assert!(app_group.any_hung);
     }

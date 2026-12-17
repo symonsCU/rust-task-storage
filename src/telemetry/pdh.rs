@@ -138,6 +138,7 @@ pub struct PdhCollector {
 impl Drop for PdhCollector {
     fn drop(&mut self) {
         if !self.query.is_null() {
+            // SAFETY: `self.query` is a non-null PDH query handle owned by `PdhCollector`.
             unsafe {
                 PdhCloseQuery(self.query);
             }
@@ -148,6 +149,7 @@ impl Drop for PdhCollector {
 fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
     let w = to_wide_null(path);
     let mut counter: PDH_HCOUNTER = null_mut();
+    // SAFETY: `query` is a valid PDH query handle and `w` is NUL-terminated UTF-16.
     let status = unsafe { PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut counter) };
     if status == 0 {
         Some(counter)
@@ -160,9 +162,13 @@ fn read_double(counter: PDH_HCOUNTER) -> Option<f64> {
     if counter.is_null() {
         return None;
     }
+    // SAFETY: `PDH_FMT_COUNTERVALUE` is a plain C union/struct where all-zeroes is a valid initial state.
     let mut val: PDH_FMT_COUNTERVALUE = unsafe { zeroed() };
-    let status = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val) };
+    // SAFETY: `counter` is a non-null PDH counter handle and `&mut val` is a valid out-pointer.
+    let status =
+        unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut val) };
     if status == 0 && is_valid_cstatus(val.CStatus) {
+        // SAFETY: `PdhGetFormattedCounterValue` succeeded with `PDH_FMT_DOUBLE`, so `doubleValue` is active.
         let d = unsafe { val.Anonymous.doubleValue };
         if d.is_finite() {
             Some(d)
@@ -180,6 +186,7 @@ fn read_wide_cstr_into(ptr: *const u16, out: &mut String) {
         return;
     }
     let mut len = 0usize;
+    // SAFETY: `ptr` is non-null and points to a NUL-terminated UTF-16 string from PDH.
     unsafe {
         while *ptr.add(len) != 0 && len < 512 {
             len += 1;
@@ -225,9 +232,8 @@ fn read_counter_array<F>(
 where
     F: FnMut(&str, f64),
 {
-    const _: () = assert!(
-        std::mem::align_of::<u64>() >= std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
-    );
+    const _: () =
+        assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
     const MIN_BUF_BYTES: usize = 32 * 1024;
     if counter.is_null() {
         return CounterArrayState::Unavailable;
@@ -241,6 +247,7 @@ where
     for _ in 0..3 {
         let mut buf_size = (buf.len() * 8) as u32;
         item_count = 0;
+        // SAFETY: `counter` is a non-null PDH counter handle and `buf` is an aligned `u64` buffer of `buf_size` bytes.
         status = unsafe {
             PdhGetFormattedCounterArrayW(
                 counter,
@@ -262,6 +269,7 @@ where
         return state;
     }
 
+    // SAFETY: `PdhGetFormattedCounterArrayW` succeeded and populated `item_count` items in `buf`.
     let items = unsafe {
         std::slice::from_raw_parts(
             buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
@@ -272,6 +280,7 @@ where
         if !is_valid_cstatus(item.FmtValue.CStatus) {
             continue;
         }
+        // SAFETY: `PdhGetFormattedCounterArrayW` was called with `PDH_FMT_DOUBLE`, so `doubleValue` is active.
         let d = unsafe { item.FmtValue.Anonymous.doubleValue };
         if d.is_finite() {
             read_wide_cstr_into(item.szName, name_buf);
@@ -284,6 +293,7 @@ where
 impl PdhCollector {
     pub fn new() -> Option<Self> {
         let mut query: PDH_HQUERY = null_mut();
+        // SAFETY: `&mut query` is a valid out-pointer for `PdhOpenQueryW`.
         if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 || query.is_null() {
             return None;
         }
@@ -304,11 +314,13 @@ impl PdhCollector {
             && c_pages_sec.is_none()
             && c_gpu_engine.is_none()
         {
+            // SAFETY: `query` is a valid PDH query handle owned by this function.
             unsafe { PdhCloseQuery(query) };
             return None;
         }
 
         // Prime sample 0 so rate counters have a baseline on the first UI tick.
+        // SAFETY: `query` is a valid open PDH query handle.
         let primed = unsafe { PdhCollectQueryData(query) } == 0;
 
         Some(Self {
@@ -333,12 +345,14 @@ impl PdhCollector {
 
     /// Re-primes PDH baseline counters without emitting a sample (used after minimize/pause).
     pub(crate) fn reprime(&mut self) {
+        // SAFETY: `self.query` is a valid open PDH query handle.
         self.primed = unsafe { PdhCollectQueryData(self.query) } == 0;
     }
 
     /// Collects the current tick. Transient post-sleep/disconnect PDH errors return `None`
     /// for individual fields rather than tearing down the query.
     pub fn sample(&mut self) -> PdhSample {
+        // SAFETY: `self.query` is a valid open PDH query handle.
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return PdhSample::default();
         }
@@ -354,14 +368,15 @@ impl PdhCollector {
         let array_buf = &mut self.array_buf;
         let name_scratch = &mut self.name_scratch;
 
-        let gpu_state = read_counter_array(self.c_gpu_engine, array_buf, name_scratch, |name, val| {
-            if let Some((pid, luid, engtype)) = parse_gpu_instance_pid_and_bucket(name) {
-                let v = val.max(0.0);
-                let bucket_key = GpuBucketKey::from_parts(luid, engtype);
-                *sys_buckets.entry(bucket_key).or_insert(0.0) += v;
-                *proc_buckets.entry((pid, bucket_key)).or_insert(0.0) += v;
-            }
-        });
+        let gpu_state =
+            read_counter_array(self.c_gpu_engine, array_buf, name_scratch, |name, val| {
+                if let Some((pid, luid, engtype)) = parse_gpu_instance_pid_and_bucket(name) {
+                    let v = val.max(0.0);
+                    let bucket_key = GpuBucketKey::from_parts(luid, engtype);
+                    *sys_buckets.entry(bucket_key).or_insert(0.0) += v;
+                    *proc_buckets.entry((pid, bucket_key)).or_insert(0.0) += v;
+                }
+            });
 
         let gpu_pct = match gpu_state {
             CounterArrayState::ItemsReady => Some(
@@ -402,7 +417,9 @@ impl PdhCollector {
             },
         );
         let gpu_shared_used_bytes = match shared_state {
-            CounterArrayState::ItemsReady | CounterArrayState::EmptyActive => Some(shared_sum as u64),
+            CounterArrayState::ItemsReady | CounterArrayState::EmptyActive => {
+                Some(shared_sum as u64)
+            }
             CounterArrayState::Unavailable | CounterArrayState::Failed => None,
         };
 

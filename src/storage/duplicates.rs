@@ -31,7 +31,9 @@ struct DupCandidate {
 fn file_identity_and_live_size(path: &Path) -> Option<((u32, u32, u32), u64)> {
     let file = std::fs::File::open(path).ok()?;
     let live_len = file.metadata().ok()?.len();
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C struct where all-zeroes is a valid initial state.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is an open `File` handle and `&mut info` is valid for writing.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
     if ok == 0 {
         return None;

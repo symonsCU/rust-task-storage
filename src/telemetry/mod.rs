@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetPriorityClass, GetProcessInformation, GetProcessTimes,
     IsProcessCritical, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
@@ -16,7 +16,9 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::actions::{enable_debug_privilege_if_elevated, execute_action, is_process_elevated, restart_as_admin};
+use crate::actions::{
+    enable_debug_privilege_if_elevated, execute_action, is_process_elevated, restart_as_admin,
+};
 use crate::model::{
     AccessState, ActionOutcome, CulpritFlags, ProcessAction, ProcessEntry, ProcessKey, SamplerCmd,
     SystemVitals, TelemetrySnapshot,
@@ -24,7 +26,9 @@ use crate::model::{
 use crate::platform::win_util::{filetime_to_u64, nt_path_to_dos_path};
 use crate::policy::evaluate_policy;
 use crate::scoring::{build_process_groups, compute_cpu_dpc, diagnose_pulse, ema, score_process};
-use nt_sys::{query_all_processes, query_process_image_path_nt, query_system_cpu_times, SysCpuTimes};
+use nt_sys::{
+    query_all_processes, query_process_image_path_nt, query_system_cpu_times, SysCpuTimes,
+};
 use pdh::PdhCollector;
 use system::{query_memory_stats, query_physical_net_octets, query_window_snapshot};
 
@@ -108,6 +112,7 @@ impl SamplerState {
             enable_debug_privilege_if_elevated();
         }
         Self {
+            // SAFETY: `GetCurrentProcessId` takes no pointers and always succeeds.
             self_pid: unsafe { GetCurrentProcessId() },
             is_elevated,
             nt_scratch: Vec::new(),
@@ -149,7 +154,8 @@ impl SamplerState {
                 next_prev.insert(key, entry);
             }
             self.prev_procs = next_prev;
-            self.meta_cache.retain(|k, _| self.prev_procs.contains_key(k));
+            self.meta_cache
+                .retain(|k, _| self.prev_procs.contains_key(k));
         }
     }
 
@@ -185,16 +191,15 @@ impl SamplerState {
                 fresh.is_critical,
             );
             entry.access = access;
-            entry.flags.set(CulpritFlags::ECO_MODE, fresh.eco_mode == Some(true));
+            entry
+                .flags
+                .set(CulpritFlags::ECO_MODE, fresh.eco_mode == Some(true));
             updated = true;
         }
 
         if updated {
-            let proc_flags: HashMap<ProcessKey, CulpritFlags> = snap
-                .processes
-                .iter()
-                .map(|p| (p.key, p.flags))
-                .collect();
+            let proc_flags: HashMap<ProcessKey, CulpritFlags> =
+                snap.processes.iter().map(|p| (p.key, p.flags)).collect();
             for g in &mut snap.groups {
                 if g.children.contains(&sel) {
                     let mut combined = CulpritFlags::default();
@@ -331,14 +336,16 @@ impl SamplerState {
                             / dt_secs) as f32;
                         let read =
                             (raw.read_bytes.saturating_sub(p.read_bytes) as f64 / dt_secs) as f32;
-                        let write = (raw.write_bytes.saturating_sub(p.write_bytes) as f64
-                            / dt_secs) as f32;
+                        let write =
+                            (raw.write_bytes.saturating_sub(p.write_bytes) as f64 / dt_secs) as f32;
                         (cpu, faults, read, write)
                     } else {
                         (0.0, 0.0, 0.0, 0.0)
                     };
 
-                    let ema_cpu = prev.map(|p| ema(p.ema_cpu, raw_cpu, 0.4)).unwrap_or(raw_cpu);
+                    let ema_cpu = prev
+                        .map(|p| ema(p.ema_cpu, raw_cpu, 0.4))
+                        .unwrap_or(raw_cpu);
                     let ema_faults = prev
                         .map(|p| ema(p.ema_faults, raw_faults, 0.4))
                         .unwrap_or(raw_faults);
@@ -352,7 +359,9 @@ impl SamplerState {
                         .as_ref()
                         .and_then(|s| s.gpu_proc_pct.get(&raw.pid).copied())
                         .unwrap_or(0.0);
-                    let ema_gpu = prev.map(|p| ema(p.ema_gpu, raw_gpu, 0.4)).unwrap_or(raw_gpu);
+                    let ema_gpu = prev
+                        .map(|p| ema(p.ema_gpu, raw_gpu, 0.4))
+                        .unwrap_or(raw_gpu);
                     let single_core_pct = (ema_cpu * logical_cpus as f32).clamp(0.0, 100.0);
                     let prev_streak = prev.map(|p| p.sustained_cpu_streak).unwrap_or(0);
                     let sustained_cpu_streak = if ema_cpu >= 18.0 || single_core_pct >= 90.0 {
@@ -485,7 +494,8 @@ impl SamplerState {
         }
 
         self.prev_procs = next_prev_procs;
-        self.meta_cache.retain(|k, _| self.prev_procs.contains_key(k));
+        self.meta_cache
+            .retain(|k, _| self.prev_procs.contains_key(k));
 
         self.vitals.top_cpu_name = top_cpu.as_ref().map(|x| x.0.clone());
         self.vitals.top_cpu_pct = top_cpu.map(|x| x.1).unwrap_or(0.0);
@@ -505,7 +515,9 @@ impl SamplerState {
                 .push(self.vitals.gpu_pct.unwrap_or(0.0));
             let mbps = ((net_rx_bps + net_tx_bps) as f64 * 8.0 / 1_000_000.0) as f32;
             self.vitals.net_history.push(mbps);
-            self.vitals.hung_ticks.push(self.vitals.hung_window_count > 0);
+            self.vitals
+                .hung_ticks
+                .push(self.vitals.hung_window_count > 0);
         }
 
         let pulse = diagnose_pulse(&self.vitals, &entries);
@@ -521,7 +533,12 @@ impl SamplerState {
         }
     }
 
-    fn get_or_refresh_meta(&mut self, key: ProcessKey, pid: u32, now: Instant) -> Option<CachedMeta> {
+    fn get_or_refresh_meta(
+        &mut self,
+        key: ProcessKey,
+        pid: u32,
+        now: Instant,
+    ) -> Option<CachedMeta> {
         if let Some(existing) = self.meta_cache.get(&key) {
             if now.duration_since(existing.refreshed_at) < Duration::from_secs(4) {
                 return Some(existing.clone());
@@ -542,8 +559,10 @@ fn query_process_meta_for_key(
     expected_create_time: Option<u64>,
     now: Instant,
 ) -> Option<CachedMeta> {
+    // SAFETY: `OpenProcess` returns a handle owned by this function or null on failure.
     let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's last-error code.
         let err = unsafe { GetLastError() };
         if expected_create_time.is_some() && err != ERROR_ACCESS_DENIED {
             return None;
@@ -563,10 +582,14 @@ fn query_process_meta_for_key(
     if let Some(expected_ct) = expected_create_time {
         if expected_ct != 0 {
             let (mut create, mut exit, mut kernel, mut user) =
+                // SAFETY: `FILETIME` is a plain C struct where all-zeroes is a valid initial state.
                 unsafe { (zeroed(), zeroed(), zeroed(), zeroed()) };
-            if unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) } == 0
+            // SAFETY: `handle` is an open process handle and all four `FILETIME` out-pointers are valid.
+            if unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) }
+                == 0
                 || filetime_to_u64(create) != expected_ct
             {
+                // SAFETY: `handle` is an open process handle owned by this function.
                 unsafe { CloseHandle(handle) };
                 return None;
             }
@@ -575,21 +598,24 @@ fn query_process_meta_for_key(
 
     let mut path_buf = [0u16; 512];
     let mut path_len = path_buf.len() as u32;
-    let exe_path = if unsafe {
-        QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len)
-    } != 0
-        && path_len > 0
-    {
-        Some(String::from_utf16_lossy(&path_buf[..path_len as usize]).into_boxed_str())
-    } else {
-        query_process_image_path_nt(pid)
-            .map(|p| nt_path_to_dos_path(&p).unwrap_or(p).into_boxed_str())
-    };
+    // SAFETY: `handle` is an open process handle and `path_buf` has capacity `path_len` `u16` elements.
+    let exe_path =
+        if unsafe { QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len) }
+            != 0
+            && path_len > 0
+        {
+            Some(String::from_utf16_lossy(&path_buf[..path_len as usize]).into_boxed_str())
+        } else {
+            query_process_image_path_nt(pid)
+                .map(|p| nt_path_to_dos_path(&p).unwrap_or(p).into_boxed_str())
+        };
 
+    // SAFETY: `handle` is an open process handle.
     let prio = unsafe { GetPriorityClass(handle) };
     let priority_class = if prio != 0 { Some(prio) } else { None };
 
     let mut crit = 0i32;
+    // SAFETY: `handle` is an open process handle and `&mut crit` is a valid `BOOL` out-pointer.
     let is_critical = if unsafe { IsProcessCritical(handle, &mut crit) } != 0 {
         Some(crit != 0)
     } else {
@@ -601,6 +627,7 @@ fn query_process_meta_for_key(
         ControlMask: 0,
         StateMask: 0,
     };
+    // SAFETY: `handle` is an open process handle and `throttle` matches `ProcessPowerThrottling` size.
     let eco_mode = if unsafe {
         GetProcessInformation(
             handle,
@@ -618,6 +645,7 @@ fn query_process_meta_for_key(
         None
     };
 
+    // SAFETY: `handle` is an open process handle owned by this function.
     unsafe { CloseHandle(handle) };
 
     Some(CachedMeta {
@@ -688,7 +716,8 @@ fn sampler_loop(
                     } else if unpaused {
                         state.rebaseline(Instant::now());
                         if !minimized {
-                            pending_resume_sample = Some(Instant::now() + Duration::from_millis(150));
+                            pending_resume_sample =
+                                Some(Instant::now() + Duration::from_millis(150));
                         }
                     }
                 }
@@ -700,7 +729,8 @@ fn sampler_loop(
                     } else if restored {
                         state.rebaseline(Instant::now());
                         if !paused {
-                            pending_resume_sample = Some(Instant::now() + Duration::from_millis(150));
+                            pending_resume_sample =
+                                Some(Instant::now() + Duration::from_millis(150));
                         }
                     }
                 }
@@ -857,7 +887,11 @@ mod tests {
         assert_eq!(state.prev_tick_at, Some(t0));
         assert_eq!(state.vitals.cpu_history.len(), 3);
         assert_eq!(state.vitals.net_history.len(), 3);
-        let enriched = updated.processes.iter().find(|p| p.key == self_key).unwrap();
+        let enriched = updated
+            .processes
+            .iter()
+            .find(|p| p.key == self_key)
+            .unwrap();
         assert!(enriched.exe_path.is_some());
     }
 

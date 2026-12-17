@@ -87,15 +87,9 @@ fn find_unquoted_exe_split(s: &str) -> Option<usize> {
         }
         for ext in KNOWN_EXE_EXTS {
             let end = idx + ext.len();
-            if end <= s.len()
-                && s.is_char_boundary(end)
-                && s[idx..end].eq_ignore_ascii_case(ext)
-            {
-                let next_ok = end == s.len()
-                    || s[end..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_whitespace);
+            if end <= s.len() && s.is_char_boundary(end) && s[idx..end].eq_ignore_ascii_case(ext) {
+                let next_ok =
+                    end == s.len() || s[end..].chars().next().is_some_and(char::is_whitespace);
                 if next_ok {
                     if is_launcher_exe(&s[..end]) {
                         return Some(end);
@@ -176,7 +170,7 @@ fn tokenize_windows_args(rest: &str) -> Vec<String> {
 
 pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.chars().any(char::is_control) {
         return None;
     }
 
@@ -218,6 +212,10 @@ pub fn uninstall_program(cmd_line: &str) -> Result<(), String> {
     let (exe, args) = parse_uninstall_command(cmd_line)
         .ok_or_else(|| "Invalid or empty uninstall command.".to_owned())?;
 
+    if exe.ends_with('\\') || exe.ends_with('/') || Path::new(&exe).is_dir() {
+        return Err("Invalid uninstall command: executable path is a directory.".to_owned());
+    }
+
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args);
 
@@ -252,6 +250,7 @@ fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
     let wname = to_wide_null(name);
     let mut ty = 0u32;
     let mut bytes = 0u32;
+    // SAFETY: `hkey` is a valid open registry key; `wname` is NUL-terminated UTF-16 and `ty`/`bytes` are valid out-pointers.
     let rc = unsafe {
         RegQueryValueExW(
             hkey,
@@ -268,6 +267,7 @@ fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
 
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
     let mut actual = (buf.len() * 2) as u32;
+    // SAFETY: `hkey` is a valid open registry key; `buf` is allocated for `actual` bytes.
     let rc = unsafe {
         RegQueryValueExW(
             hkey,
@@ -291,6 +291,7 @@ fn read_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
     let mut ty = 0u32;
     let mut val = 0u32;
     let mut bytes = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `hkey` is a valid open registry key; `val` is a 4-byte `u32` matching `bytes`.
     let rc = unsafe {
         RegQueryValueExW(
             hkey,
@@ -333,6 +334,7 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
     for (hive, subkey, source) in roots {
         let wsub = to_wide_null(subkey);
         let mut hroot: HKEY = std::ptr::null_mut();
+        // SAFETY: `hive` is a predefined HKEY constant; `wsub` is NUL-terminated UTF-16 and `hroot` is a valid out-pointer.
         let rc = unsafe { RegOpenKeyExW(hive, wsub.as_ptr(), 0, KEY_READ, &mut hroot) };
         if rc != ERROR_SUCCESS || hroot.is_null() {
             continue;
@@ -342,6 +344,7 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
         let mut name_buf = [0u16; 512];
         loop {
             let mut name_len = name_buf.len() as u32;
+            // SAFETY: `hroot` is an open registry key and `name_buf` is a 512-element writable `u16` buffer.
             let rc = unsafe {
                 RegEnumKeyExW(
                     hroot,
@@ -363,6 +366,7 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
             let subkey_name = wide_slice_to_string(&name_buf[..subkey_len]);
 
             let mut happ: HKEY = std::ptr::null_mut();
+            // SAFETY: `hroot` is an open registry key and `name_buf` holds a NUL-terminated subkey name from `RegEnumKeyExW`.
             let rc_open =
                 unsafe { RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut happ) };
             if rc_open != ERROR_SUCCESS || happ.is_null() {
@@ -407,20 +411,24 @@ pub fn load_installed_programs() -> Vec<InstalledProgram> {
                 }
             }
 
+            // SAFETY: `happ` is an open registry key handle owned by this loop iteration.
             unsafe {
                 RegCloseKey(happ);
             }
         }
 
+        // SAFETY: `hroot` is an open registry key handle owned by this loop iteration.
         unsafe {
             RegCloseKey(hroot);
         }
     }
 
     out.sort_by(|a, b| {
-        b.estimated_size_kb
-            .cmp(&a.estimated_size_kb)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.estimated_size_kb.cmp(&a.estimated_size_kb).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     out
 }
@@ -506,9 +514,8 @@ mod tests {
         assert!(args.is_empty());
 
         // Unquoted path with spaces + args
-        let (exe, args) =
-            parse_uninstall_command(r"C:\Program Files\My App\uninst.exe /S")
-                .expect("unquoted exe with spaces");
+        let (exe, args) = parse_uninstall_command(r"C:\Program Files\My App\uninst.exe /S")
+            .expect("unquoted exe with spaces");
         assert_eq!(exe, r"C:\Program Files\My App\uninst.exe");
         assert_eq!(args, vec!["/S"]);
 
@@ -520,9 +527,8 @@ mod tests {
         assert_eq!(args, vec!["-silent"]);
 
         // Unquoted path with UTF-8 multi-byte chars and spaces
-        let (exe, args) =
-            parse_uninstall_command(r"C:\Program Files\日本語\uninst.exe /S")
-                .expect("utf8 unquoted path");
+        let (exe, args) = parse_uninstall_command(r"C:\Program Files\日本語\uninst.exe /S")
+            .expect("utf8 unquoted path");
         assert_eq!(exe, r"C:\Program Files\日本語\uninst.exe");
         assert_eq!(args, vec!["/S"]);
 
@@ -536,9 +542,8 @@ mod tests {
             vec!["/I{12345678-ABCD-1234-ABCD-1234567890AB}", "/qn"]
         );
 
-        let (exe, args) =
-            parse_uninstall_command(r"C:\Windows\System32\msiexec /X {GUID} /qn")
-                .expect("full path msiexec without ext");
+        let (exe, args) = parse_uninstall_command(r"C:\Windows\System32\msiexec /X {GUID} /qn")
+            .expect("full path msiexec without ext");
         assert_eq!(exe, r"C:\Windows\System32\msiexec");
         assert_eq!(args, vec!["/X", "{GUID}", "/qn"]);
 
@@ -570,9 +575,8 @@ mod tests {
         );
 
         // Trailing backslash before closing quote
-        let (exe, args) =
-            parse_uninstall_command(r#""C:\App\uninst.exe" /P="C:\Dir\\" /S"#)
-                .expect("escaped backslash before closing quote");
+        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" /P="C:\Dir\\" /S"#)
+            .expect("escaped backslash before closing quote");
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![r"/P=C:\Dir\", "/S"]);
 
@@ -582,7 +586,10 @@ mod tests {
         assert_eq!(parse_uninstall_command(r#""""#), None);
         assert_eq!(parse_uninstall_command(r#"""""#), None);
         assert_eq!(parse_uninstall_command(r#""  " /S"#), None);
-        assert_eq!(parse_uninstall_command(r#""C:\Program Files\uninst.exe"#), None);
+        assert_eq!(
+            parse_uninstall_command(r#""C:\Program Files\uninst.exe"#),
+            None
+        );
         assert_eq!(parse_uninstall_command(r#""C:\App\" /S"#), None);
         assert_eq!(parse_uninstall_command(r#""C:\App/" /S"#), None);
         assert_eq!(parse_uninstall_command(r"C:\App\ /S"), None);
@@ -597,8 +604,8 @@ mod tests {
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![r#"/A=foo"bar /S"#]);
 
-        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" """ /S"#)
-            .expect("triple quote arg");
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\App\uninst.exe" """ /S"#).expect("triple quote arg");
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![r#"""#, "/S"]);
 
@@ -612,14 +619,14 @@ mod tests {
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![r#"/MSG=say "hi""#, "/S"]);
 
-        let (exe, args) = parse_uninstall_command(r#""C:\App\uninst.exe" """#)
-            .expect("empty quoted arg");
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\App\uninst.exe" """#).expect("empty quoted arg");
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec![""]);
 
         // Unquoted relative path with spaces
-        let (exe, args) = parse_uninstall_command(r"my folder\uninst.exe /S")
-            .expect("relative path with spaces");
+        let (exe, args) =
+            parse_uninstall_command(r"my folder\uninst.exe /S").expect("relative path with spaces");
         assert_eq!(exe, r"my folder\uninst.exe");
         assert_eq!(args, vec!["/S"]);
 
@@ -635,14 +642,19 @@ mod tests {
         assert_eq!(exe, "msiexec");
         assert_eq!(args, vec!["/i", r"C:\My", r"Folder\pkg.msi"]);
 
-        let (exe, args) = parse_uninstall_command(r"C:\Windows\System32\rundll32.exe advpack.dll,LaunchINFSection C:\My Folder\x.inf")
-            .expect("rundll32 splits immediately");
+        let (exe, args) = parse_uninstall_command(
+            r"C:\Windows\System32\rundll32.exe advpack.dll,LaunchINFSection C:\My Folder\x.inf",
+        )
+        .expect("rundll32 splits immediately");
         assert_eq!(exe, r"C:\Windows\System32\rundll32.exe");
-        assert_eq!(args, vec!["advpack.dll,LaunchINFSection", r"C:\My", r"Folder\x.inf"]);
+        assert_eq!(
+            args,
+            vec!["advpack.dll,LaunchINFSection", r"C:\My", r"Folder\x.inf"]
+        );
 
         // Doubled outer quotes wrapping executable path
-        let (exe, args) = parse_uninstall_command(r#"""C:\App\uninst.exe"" /S"#)
-            .expect("doubled outer quotes");
+        let (exe, args) =
+            parse_uninstall_command(r#"""C:\App\uninst.exe"" /S"#).expect("doubled outer quotes");
         assert_eq!(exe, r"C:\App\uninst.exe");
         assert_eq!(args, vec!["/S"]);
 
@@ -653,15 +665,13 @@ mod tests {
         assert_eq!(exe, r"C:\Program Files\App\uninst.exe");
         assert_eq!(args, vec![r"C:\Other\helper.exe"]);
 
-        let (exe, args) =
-            parse_uninstall_command(r"C:\My Tools\msiexec.exe C:\MyApp\setup.msi")
-                .expect("unquoted msiexec followed by unquoted msi arg");
+        let (exe, args) = parse_uninstall_command(r"C:\My Tools\msiexec.exe C:\MyApp\setup.msi")
+            .expect("unquoted msiexec followed by unquoted msi arg");
         assert_eq!(exe, r"C:\My Tools\msiexec.exe");
         assert_eq!(args, vec![r"C:\MyApp\setup.msi"]);
 
-        let (exe, args) =
-            parse_uninstall_command(r"C:\My Tools\msiexec.exe my folder\setup.msi")
-                .expect("unquoted msiexec followed by relative msi arg");
+        let (exe, args) = parse_uninstall_command(r"C:\My Tools\msiexec.exe my folder\setup.msi")
+            .expect("unquoted msiexec followed by relative msi arg");
         assert_eq!(exe, r"C:\My Tools\msiexec.exe");
         assert_eq!(args, vec!["my", r"folder\setup.msi"]);
 
@@ -671,9 +681,8 @@ mod tests {
         assert_eq!(exe, r"C:\My Tools\uninst.exe");
         assert_eq!(args, vec![r"\\server\share\helper.exe"]);
 
-        let (exe, args) =
-            parse_uninstall_command(r"C:\My Tools\uninst.exe D:/Other/helper.exe")
-                .expect("unquoted exe followed by forward-slash drive arg");
+        let (exe, args) = parse_uninstall_command(r"C:\My Tools\uninst.exe D:/Other/helper.exe")
+            .expect("unquoted exe followed by forward-slash drive arg");
         assert_eq!(exe, r"C:\My Tools\uninst.exe");
         assert_eq!(args, vec!["D:/Other/helper.exe"]);
 
@@ -682,7 +691,10 @@ mod tests {
 
     #[test]
     fn format_install_date_normalizes_and_filters_invalid() {
-        assert_eq!(format_install_date("20240315").as_deref(), Some("2024-03-15"));
+        assert_eq!(
+            format_install_date("20240315").as_deref(),
+            Some("2024-03-15")
+        );
         assert_eq!(
             format_install_date(" 2024-03-15 ").as_deref(),
             Some("2024-03-15")
@@ -700,7 +712,10 @@ mod tests {
         assert!(empty_err.contains("Invalid or empty"), "got: {empty_err}");
 
         let unclosed_err = uninstall_program(r#""C:\Program Files\uninst.exe"#).unwrap_err();
-        assert!(unclosed_err.contains("Invalid or empty"), "got: {unclosed_err}");
+        assert!(
+            unclosed_err.contains("Invalid or empty"),
+            "got: {unclosed_err}"
+        );
 
         let missing_err = uninstall_program(
             r#""C:\__nonexistent_uninstall_dir__\definitely_missing_uninstaller_xyz.exe" /S"#,
@@ -730,5 +745,35 @@ mod tests {
                 p.id
             );
         }
+    }
+
+    #[test]
+    fn test_parse_uninstall_rejects_control_chars() {
+        assert_eq!(parse_uninstall_command("C:\\app\\unins.exe\n/S"), None);
+        assert_eq!(parse_uninstall_command("C:\\app\\unins.exe\r/S"), None);
+        assert_eq!(parse_uninstall_command("C:\\app\\unins.exe\0/S"), None);
+    }
+
+    #[test]
+    fn test_parse_uninstall_rejects_bare_dir_and_empty_exe() {
+        assert_eq!(
+            parse_uninstall_command("\"C:\\Program Files\\App\\\" /S"),
+            None
+        );
+        assert_eq!(parse_uninstall_command("\"\" /S"), None);
+        assert_eq!(
+            parse_uninstall_command(r#""C:\Program Files\My App\unins.exe" /S"#),
+            Some((
+                r"C:\Program Files\My App\unins.exe".to_owned(),
+                vec!["/S".to_owned()]
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command(r"C:\Program Files\My App\unins.exe /S"),
+            Some((
+                r"C:\Program Files\My App\unins.exe".to_owned(),
+                vec!["/S".to_owned()]
+            ))
+        );
     }
 }

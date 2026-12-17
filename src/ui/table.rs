@@ -171,7 +171,10 @@ fn compare_processes(a: &ProcessEntry, b: &ProcessEntry, col: SortColumn, desc: 
             .sluggish_score
             .total_cmp(&b.sluggish_score)
             .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct)),
-        SortColumn::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        SortColumn::Name => a
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase()),
         SortColumn::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
         SortColumn::Ram => a.private_ws_bytes.cmp(&b.private_ws_bytes),
         SortColumn::Disk => a
@@ -369,19 +372,17 @@ pub fn render_process_table(
                             }
                             let label = format!("{} ({})", g.display_name, g.children.len());
                             if ui
-                                .add(egui::Label::new(RichText::new(label).strong()).sense(Sense::click()))
+                                .add(
+                                    egui::Label::new(RichText::new(label).strong())
+                                        .sense(Sense::click()),
+                                )
                                 .clicked()
                             {
                                 toggle_group = Some(gid);
                             }
                         });
                         row.col(|ui| {
-                            render_score_badges(
-                                ui,
-                                g.max_score,
-                                g.combined_flags,
-                                &[],
-                            );
+                            render_score_badges(ui, g.max_score, g.combined_flags, &[]);
                         });
                         row.col(|ui| {
                             ui.monospace(format!("{:.1}%", g.total_cpu_pct));
@@ -400,7 +401,10 @@ pub fn render_process_table(
                                 if ui.small_button("Inspect").clicked() {
                                     select_key = Some(rk);
                                 }
-                            } else if ui.small_button(if expanded { "Collapse" } else { "Expand" }).clicked() {
+                            } else if ui
+                                .small_button(if expanded { "Collapse" } else { "Expand" })
+                                .clicked()
+                            {
                                 toggle_group = Some(gid);
                             }
                         });
@@ -517,9 +521,7 @@ pub fn render_process_table(
                         });
 
                         row.col(|ui| {
-                            ui.monospace(format_bps(
-                                p.io_read_bps.saturating_add(p.io_write_bps),
-                            ));
+                            ui.monospace(format_bps(p.io_read_bps.saturating_add(p.io_write_bps)));
                         });
 
                         row.col(|ui| {
@@ -547,7 +549,10 @@ pub fn render_process_table(
                                     confirm_req = Some(ConfirmEndDialog {
                                         key: p.key,
                                         name: p.name.to_string(),
-                                        window_title: p.window_title.as_ref().map(|s| s.to_string()),
+                                        window_title: p
+                                            .window_title
+                                            .as_ref()
+                                            .map(|s| s.to_string()),
                                         policy: p.policy,
                                         kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
                                             ConfirmKind::RestartExplorer
@@ -569,7 +574,10 @@ pub fn render_process_table(
                                     confirm_req = Some(ConfirmEndDialog {
                                         key: p.key,
                                         name: p.name.to_string(),
-                                        window_title: p.window_title.as_ref().map(|s| s.to_string()),
+                                        window_title: p
+                                            .window_title
+                                            .as_ref()
+                                            .map(|s| s.to_string()),
                                         policy: p.policy,
                                         kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
                                             ConfirmKind::RestartExplorer
@@ -641,7 +649,11 @@ pub fn render_process_table(
 
 fn sort_header(ui: &mut Ui, label: &str, col: SortColumn, state: &AppState) -> bool {
     let arrow = if state.sort_col == col {
-        if state.sort_desc { " v" } else { " ^" }
+        if state.sort_desc {
+            " v"
+        } else {
+            " ^"
+        }
     } else {
         ""
     };
@@ -656,21 +668,11 @@ fn draw_expand_arrow(ui: &mut Ui, expanded: bool) -> bool {
     } else {
         crate::ui::icons::UiIcon::ChevronRight
     };
-    crate::ui::icons::paint_small_icon(
-        ui.painter(),
-        rect,
-        icon,
-        crate::ui::theme::TEXT_SECONDARY,
-    );
+    crate::ui::icons::paint_small_icon(ui.painter(), rect, icon, crate::ui::theme::TEXT_SECONDARY);
     resp.clicked()
 }
 
-fn render_score_badges(
-    ui: &mut Ui,
-    score: f32,
-    flags: CulpritFlags,
-    reasons: &[String],
-) {
+fn render_score_badges(ui: &mut Ui, score: f32, flags: CulpritFlags, reasons: &[String]) {
     let score_color = if score >= 50.0 {
         Color32::from_rgb(239, 68, 68)
     } else if score >= 20.0 {

@@ -1,5 +1,5 @@
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use crate::storage::model::{ext_color_and_desc, StorageTree};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 #[derive(Clone, Debug)]
 pub struct TreemapLeaf {
@@ -17,11 +17,7 @@ pub struct TreemapCache {
     pub leaves: Vec<TreemapLeaf>,
 }
 
-pub fn build_treemap_leaves(
-    tree: &StorageTree,
-    root_id: usize,
-    bounds: Rect,
-) -> Vec<TreemapLeaf> {
+pub fn build_treemap_leaves(tree: &StorageTree, root_id: usize, bounds: Rect) -> Vec<TreemapLeaf> {
     let mut leaves = Vec::with_capacity(512);
     if bounds.width() < 2.0 || bounds.height() < 2.0 {
         return leaves;
@@ -90,7 +86,12 @@ fn layout_node(
         let Some(c) = tree.nodes.get(cid) else {
             continue;
         };
-        if c.is_dir && !c.children.is_empty() && depth + 1 < 5 && child_rect.width() >= 8.0 && child_rect.height() >= 8.0 {
+        if c.is_dir
+            && !c.children.is_empty()
+            && depth + 1 < 5
+            && child_rect.width() >= 8.0
+            && child_rect.height() >= 8.0
+        {
             layout_node(tree, cid, child_rect, depth + 1, out);
         } else {
             let (rgb, _) = if c.is_dir {
@@ -187,7 +188,10 @@ fn layout_row(row: &[(usize, f64)], bounds: Rect, out: &mut Vec<(usize, Rect)>) 
         let mut y = bounds.top();
         for &(id, area) in row {
             let h = ((area / (row_w.max(0.01) as f64)) as f32).min(bounds.bottom() - y);
-            let r = Rect::from_min_max(Pos2::new(bounds.left(), y), Pos2::new(bounds.left() + row_w, y + h));
+            let r = Rect::from_min_max(
+                Pos2::new(bounds.left(), y),
+                Pos2::new(bounds.left() + row_w, y + h),
+            );
             out.push((id, r));
             y += h;
         }
@@ -197,7 +201,10 @@ fn layout_row(row: &[(usize, f64)], bounds: Rect, out: &mut Vec<(usize, Rect)>) 
         let mut x = bounds.left();
         for &(id, area) in row {
             let w = ((area / (row_h.max(0.01) as f64)) as f32).min(bounds.right() - x);
-            let r = Rect::from_min_max(Pos2::new(x, bounds.top()), Pos2::new(x + w, bounds.top() + row_h));
+            let r = Rect::from_min_max(
+                Pos2::new(x, bounds.top()),
+                Pos2::new(x + w, bounds.top() + row_h),
+            );
             out.push((id, r));
             x += w;
         }
@@ -258,11 +265,7 @@ pub fn render_treemap(
     for leaf in leaves {
         let dimmed = selected_ext.is_some_and(|ext| leaf.ext != ext);
         let fill = if dimmed {
-            Color32::from_rgb(
-                leaf.color.r() / 3,
-                leaf.color.g() / 3,
-                leaf.color.b() / 3,
-            )
+            Color32::from_rgb(leaf.color.r() / 3, leaf.color.g() / 3, leaf.color.b() / 3)
         } else {
             leaf.color
         };
@@ -273,10 +276,22 @@ pub fn render_treemap(
         if leaf.rect.width() >= 4.0 && leaf.rect.height() >= 4.0 {
             let hi = Color32::from_rgba_unmultiplied(255, 255, 255, if dimmed { 18 } else { 52 });
             let lo = Color32::from_rgba_unmultiplied(0, 0, 0, 120);
-            painter.line_segment([leaf.rect.left_top(), leaf.rect.right_top()], Stroke::new(1.0, hi));
-            painter.line_segment([leaf.rect.left_top(), leaf.rect.left_bottom()], Stroke::new(1.0, hi));
-            painter.line_segment([leaf.rect.left_bottom(), leaf.rect.right_bottom()], Stroke::new(1.0, lo));
-            painter.line_segment([leaf.rect.right_top(), leaf.rect.right_bottom()], Stroke::new(1.0, lo));
+            painter.line_segment(
+                [leaf.rect.left_top(), leaf.rect.right_top()],
+                Stroke::new(1.0, hi),
+            );
+            painter.line_segment(
+                [leaf.rect.left_top(), leaf.rect.left_bottom()],
+                Stroke::new(1.0, hi),
+            );
+            painter.line_segment(
+                [leaf.rect.left_bottom(), leaf.rect.right_bottom()],
+                Stroke::new(1.0, lo),
+            );
+            painter.line_segment(
+                [leaf.rect.right_top(), leaf.rect.right_bottom()],
+                Stroke::new(1.0, lo),
+            );
         }
 
         if let Some(pos) = hover_pos {

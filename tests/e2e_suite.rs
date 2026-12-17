@@ -28,14 +28,13 @@ use rust_task_storage::scoring::{
 use rust_task_storage::storage::model::{ext_color_and_desc, ProgramEvent, ScanEvent, StorageTree};
 use rust_task_storage::storage::programs::{load_installed_programs, spawn_load_programs};
 use rust_task_storage::storage::scanner::{
-    delete_permanently, enumerate_drives, is_critical_windows_path, move_to_recycle_bin,
-    spawn_scan,
+    delete_permanently, enumerate_drives, is_critical_windows_path, move_to_recycle_bin, spawn_scan,
 };
 use rust_task_storage::telemetry::nt_sys::{query_all_processes, query_system_cpu_times};
-use rust_task_storage::telemetry::{start_sampler, SamplerHandle};
 use rust_task_storage::telemetry::system::{
     query_memory_stats, query_physical_net_octets, query_window_snapshot,
 };
+use rust_task_storage::telemetry::{start_sampler, SamplerHandle};
 use rust_task_storage::ui::storage::StorageTabController;
 use rust_task_storage::ui::treemap::{build_treemap_leaves, squarify};
 
@@ -49,11 +48,8 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rts_e2e_{prefix}_{}_{}",
-            std::process::id(),
-            id
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rts_e2e_{prefix}_{}_{}", std::process::id(), id));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("failed to create temp test dir");
         Self { path }
@@ -652,9 +648,10 @@ mod tier1_feature_coverage {
                     pid: root.pid,
                     create_time_100ns: root.create_time_100ns,
                 });
-                if procs.iter().any(|p| {
-                    p.ppid == child_pid && p.create_time_100ns >= root.create_time_100ns
-                }) {
+                if procs
+                    .iter()
+                    .any(|p| p.ppid == child_pid && p.create_time_100ns >= root.create_time_100ns)
+                {
                     has_descendant = true;
                     break;
                 }
@@ -779,7 +776,12 @@ mod tier1_feature_coverage {
         }
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(true));
-        spawn_scan(c_dir.path().to_string_lossy().into_owned(), tx, cancel, None);
+        spawn_scan(
+            c_dir.path().to_string_lossy().into_owned(),
+            tx,
+            cancel,
+            None,
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_cancelled = false;
@@ -794,7 +796,10 @@ mod tier1_feature_coverage {
                 Err(_) => break,
             }
         }
-        assert!(saw_cancelled, "expected ScanEvent::Cancelled when cancel flag set");
+        assert!(
+            saw_cancelled,
+            "expected ScanEvent::Cancelled when cancel flag set"
+        );
     }
 
     #[test]
@@ -977,7 +982,10 @@ mod tier1_feature_coverage {
         squarify(&[(1, 500), (2, 300), (3, 150), (4, 50)], bounds, &mut sq);
         assert_eq!(sq.len(), 4);
         let total_area: f32 = sq.iter().map(|(_, r)| r.width() * r.height()).sum();
-        assert!((total_area - 80_000.0).abs() < 2.0, "total_area={total_area}");
+        assert!(
+            (total_area - 80_000.0).abs() < 2.0,
+            "total_area={total_area}"
+        );
         for (_, r) in &sq {
             assert!(r.width() > 0.0 && r.height() > 0.0);
             assert!(r.left() >= bounds.left() - 0.1 && r.right() <= bounds.right() + 0.1);
@@ -1385,8 +1393,12 @@ mod tier2_boundary_cases {
                 .any(|g| g.display_name.as_ref() == "parent.exe" && g.children.len() > 1),
             "PID-reused parent must not adopt older child"
         );
-        assert!(groups.iter().any(|g| g.display_name.as_ref() == "self_cycle.exe"));
-        assert!(groups.iter().any(|g| g.display_name.as_ref() == "cyc_a.exe"));
+        assert!(groups
+            .iter()
+            .any(|g| g.display_name.as_ref() == "self_cycle.exe"));
+        assert!(groups
+            .iter()
+            .any(|g| g.display_name.as_ref() == "cyc_a.exe"));
     }
 
     #[test]

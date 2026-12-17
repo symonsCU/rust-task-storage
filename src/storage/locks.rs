@@ -19,6 +19,7 @@ struct RmSession(u32);
 
 impl Drop for RmSession {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid Restart Manager session handle owned by `RmSession`.
         unsafe {
             let _ = RmEndSession(self.0);
         }
@@ -91,12 +92,14 @@ pub fn query_file_locks(path: &Path) -> Result<Vec<FileLockOwner>, String> {
 
     let mut session_handle: u32 = 0;
     let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+    // SAFETY: `session_handle` and `session_key` are valid writable buffers of the required size.
     let rc_start = unsafe { RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr()) };
     if rc_start != ERROR_SUCCESS {
         return Err(format!("RmStartSession failed (error {rc_start})"));
     }
     let session = RmSession(session_handle);
 
+    // SAFETY: `session.0` is an open RM session and `ptrs` points to NUL-terminated UTF-16 strings alive for this call.
     let rc_reg = unsafe {
         RmRegisterResources(
             session.0,
@@ -123,17 +126,11 @@ pub fn query_file_locks(path: &Path) -> Result<Vec<FileLockOwner>, String> {
         } else {
             buf.as_mut_ptr()
         };
-        let rc = unsafe {
-            RmGetList(
-                session.0,
-                &mut needed,
-                &mut count,
-                ptr,
-                &mut reboot_reasons,
-            )
-        };
+        // SAFETY: `needed`, `count`, and `reboot_reasons` are valid; `ptr` is null when `buf` is empty or points to `count` elements.
+        let rc = unsafe { RmGetList(session.0, &mut needed, &mut count, ptr, &mut reboot_reasons) };
         if rc == ERROR_MORE_DATA {
             count = needed.max(1);
+            // SAFETY: `RM_PROCESS_INFO` is a plain C struct where all-zeroes is a valid initial state.
             buf.resize_with(count as usize, || unsafe { std::mem::zeroed() });
             continue;
         }

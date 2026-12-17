@@ -58,7 +58,11 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn read_volume_at(file: &mut std::fs::File, byte_offset: u64, buf: &mut [u8]) -> Result<(), String> {
+fn read_volume_at(
+    file: &mut std::fs::File,
+    byte_offset: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
     file.seek(SeekFrom::Start(byte_offset))
         .map_err(|e| format!("seek failed at {byte_offset}: {e}"))?;
     file.read_exact(buf)
@@ -143,9 +147,7 @@ pub fn decode_data_runs(bytes: &[u8]) -> Result<Vec<(u64, i64)>, String> {
         let delta = i64::from_le_bytes(off_buf);
         pos += off_bytes;
 
-        let lcn = prev_lcn
-            .checked_add(delta)
-            .ok_or("LCN delta overflow")?;
+        let lcn = prev_lcn.checked_add(delta).ok_or("LCN delta overflow")?;
         if lcn < 0 {
             return Err("Negative LCN computed from data run".into());
         }
@@ -156,7 +158,10 @@ pub fn decode_data_runs(bytes: &[u8]) -> Result<Vec<(u64, i64)>, String> {
     Ok(runs)
 }
 
-pub fn parse_mft_record(record: &[u8], record_index: u64) -> Result<Option<ParsedMftRecord>, String> {
+pub fn parse_mft_record(
+    record: &[u8],
+    record_index: u64,
+) -> Result<Option<ParsedMftRecord>, String> {
     if record.len() < 48 {
         return Err("Record shorter than MFT header".into());
     }
@@ -205,8 +210,7 @@ pub fn parse_mft_record(record: &[u8], record_index: u64) -> Result<Option<Parse
             ATTR_STANDARD_INFO if !non_resident => {
                 if let Some(val_off) = read_u16_le(attr, 20).map(|v| v as usize) {
                     if let Some(ft) = read_u64_le(attr, val_off + 8) {
-                        modified_unix_secs =
-                            (ft / 10_000_000) as i64 - WINDOWS_TO_UNIX_EPOCH_SECS;
+                        modified_unix_secs = (ft / 10_000_000) as i64 - WINDOWS_TO_UNIX_EPOCH_SECS;
                     }
                     if let Some(attrs) = read_u32_le(attr, val_off + 32) {
                         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -314,6 +318,7 @@ pub fn try_scan_ntfs_mft(
     let root_slash = format!("{trimmed}\\");
     let wroot = to_wide_null(&root_slash);
     let mut fs_name = [0u16; 32];
+    // SAFETY: `wroot` is NUL-terminated UTF-16 and `fs_name` is a 32-element writable `u16` buffer.
     let vol_ok = unsafe {
         GetVolumeInformationW(
             wroot.as_ptr(),
@@ -332,6 +337,7 @@ pub fn try_scan_ntfs_mft(
 
     let dev_path = format!(r"\\.\{trimmed}");
     let wdev = to_wide_null(&dev_path);
+    // SAFETY: `wdev` is a NUL-terminated UTF-16 volume path; `CreateFileW` returns a handle or `INVALID_HANDLE_VALUE`.
     let raw_handle = unsafe {
         CreateFileW(
             wdev.as_ptr(),
@@ -346,10 +352,13 @@ pub fn try_scan_ntfs_mft(
     if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
         return Err(format!("Failed to open raw volume {dev_path}"));
     }
+    // SAFETY: `raw_handle` was just verified non-null and not `INVALID_HANDLE_VALUE`, transferring ownership to `File`.
     let mut vol_file = unsafe { std::fs::File::from_raw_handle(raw_handle as RawHandle) };
 
+    // SAFETY: `NTFS_VOLUME_DATA_BUFFER` is a plain C struct where all-zeroes is a valid initial state.
     let mut vol_data: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut returned = 0u32;
+    // SAFETY: `vol_file` is an open volume handle and `vol_data` / `returned` are valid writable buffers.
     let ioctl_ok = unsafe {
         DeviceIoControl(
             vol_file.as_raw_handle() as _,
@@ -378,16 +387,20 @@ pub fn try_scan_ntfs_mft(
     // Read record 0 ($MFT itself) aligned to sector_size
     let rec0_len = rec_size.max(sector_size);
     let mut rec0 = vec![0u8; rec0_len];
-    read_volume_at(&mut vol_file, (mft_start_lcn as u64) * cluster_size, &mut rec0)?;
+    read_volume_at(
+        &mut vol_file,
+        (mft_start_lcn as u64) * cluster_size,
+        &mut rec0,
+    )?;
     apply_usa_fixup(&mut rec0[..rec_size], sector_size)?;
-    let parsed0 = parse_mft_record(&rec0[..rec_size], 0)?
-        .ok_or("Missing record 0 in $MFT")?;
+    let parsed0 = parse_mft_record(&rec0[..rec_size], 0)?.ok_or("Missing record 0 in $MFT")?;
     if parsed0.has_attribute_list || parsed0.data_runs.is_empty() {
         return Err("$MFT record 0 uses attribute list or has no data runs".into());
     }
 
     let max_records = (mft_valid_len / rec_size as u64) as usize;
-    let mut mft_entries: Vec<(u64, ParsedMftRecord)> = Vec::with_capacity(max_records.min(1_000_000));
+    let mut mft_entries: Vec<(u64, ParsedMftRecord)> =
+        Vec::with_capacity(max_records.min(1_000_000));
     let mut files_scanned = 0u64;
     let mut folders_scanned = 0u64;
     let mut bytes_scanned = 0u64;
@@ -402,17 +415,16 @@ pub fn try_scan_ntfs_mft(
         if valid_remaining == 0 || cancel.load(Ordering::Relaxed) {
             break;
         }
-        let mut run_bytes = cluster_cnt.saturating_mul(cluster_size).min(valid_remaining);
+        let mut run_bytes = cluster_cnt
+            .saturating_mul(cluster_size)
+            .min(valid_remaining);
         let mut offset = (start_lcn as u64).saturating_mul(cluster_size);
 
         while run_bytes >= rec_size as u64 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            let to_read = (run_bytes as usize)
-                .min(buf.len())
-                / sector_size
-                * sector_size;
+            let to_read = (run_bytes as usize).min(buf.len()) / sector_size * sector_size;
             if to_read < rec_size {
                 break;
             }

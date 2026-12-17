@@ -388,8 +388,10 @@ impl StorageTabController {
             return;
         }
         let Some(tree) = self.state.tree.clone() else {
-            self.state.status_message =
-                Some(("Scan a drive or folder first before finding duplicates.".into(), true));
+            self.state.status_message = Some((
+                "Scan a drive or folder first before finding duplicates.".into(),
+                true,
+            ));
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -706,7 +708,13 @@ impl StorageTabController {
                         if node.removed {
                             None
                         } else {
-                            Some((sel, node.name.clone(), tree.full_path(sel), node.size, node.is_dir))
+                            Some((
+                                sel,
+                                node.name.clone(),
+                                tree.full_path(sel),
+                                node.size,
+                                node.is_dir,
+                            ))
                         }
                     });
                 if let Some((sel, name, path, size, is_dir)) = sel_info {
@@ -769,8 +777,10 @@ impl StorageTabController {
         if self.state.tree.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("Choose a drive or folder above and click Scan to analyze disk usage.")
-                        .color(theme::TEXT_MUTED),
+                    RichText::new(
+                        "Choose a drive or folder above and click Scan to analyze disk usage.",
+                    )
+                    .color(theme::TEXT_MUTED),
                 );
             });
             return;
@@ -779,7 +789,8 @@ impl StorageTabController {
         self.rebuild_visible_rows();
 
         let total_avail_h = ui.available_height();
-        let top_h = (total_avail_h * self.split_ratio).clamp(150.0, (total_avail_h - 140.0).max(150.0));
+        let top_h =
+            (total_avail_h * self.split_ratio).clamp(150.0, (total_avail_h - 140.0).max(150.0));
 
         // Top Split: Left (Tree/File Table) + Right (Extension Legend)
         ui.allocate_ui_with_layout(
@@ -815,10 +826,8 @@ impl StorageTabController {
         );
 
         // Draggable Splitter
-        let (sep_rect, sep_resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 8.0),
-            Sense::drag(),
-        );
+        let (sep_rect, sep_resp) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::drag());
         let hovered_sep = sep_resp.hovered() || sep_resp.dragged();
         let line_color = if hovered_sep {
             theme::ACCENT_BLUE
@@ -898,7 +907,8 @@ impl StorageTabController {
                         .small()
                         .color(theme::TEXT_SECONDARY),
                 );
-                if self.state.selected_ext.is_some() && ui.small_button("Clear Ext Filter").clicked()
+                if self.state.selected_ext.is_some()
+                    && ui.small_button("Clear Ext Filter").clicked()
                 {
                     self.state.selected_ext = None;
                 }
@@ -936,24 +946,14 @@ impl StorageTabController {
                     }
                     TreemapAction::Recycle(nid) => {
                         if let Some(n) = tree.nodes.get(nid) {
-                            pending_confirm = Some((
-                                nid,
-                                n.name.clone(),
-                                tree.full_path(nid),
-                                n.size,
-                                false,
-                            ));
+                            pending_confirm =
+                                Some((nid, n.name.clone(), tree.full_path(nid), n.size, false));
                         }
                     }
                     TreemapAction::PermanentDelete(nid) => {
                         if let Some(n) = tree.nodes.get(nid) {
-                            pending_confirm = Some((
-                                nid,
-                                n.name.clone(),
-                                tree.full_path(nid),
-                                n.size,
-                                true,
-                            ));
+                            pending_confirm =
+                                Some((nid, n.name.clone(), tree.full_path(nid), n.size, true));
                         }
                     }
                 }
@@ -1018,8 +1018,11 @@ impl StorageTabController {
                         for owner in owners {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{} (PID {})", owner.app_name, owner.pid))
-                                        .strong(),
+                                    RichText::new(format!(
+                                        "{} (PID {})",
+                                        owner.app_name, owner.pid
+                                    ))
+                                    .strong(),
                                 );
                                 ui.label(
                                     RichText::new(&owner.process_type)
@@ -1075,7 +1078,14 @@ impl StorageTabController {
             .column(Column::initial(70.0).at_least(50.0))
             .column(Column::initial(70.0).at_least(50.0))
             .header(22.0, |mut header| {
-                for h in ["Folder / File", "% of Parent", "Size", "Items", "Files", "Folders"] {
+                for h in [
+                    "Folder / File",
+                    "% of Parent",
+                    "Size",
+                    "Items",
+                    "Files",
+                    "Folders",
+                ] {
                     header.col(|ui| {
                         ui.strong(h);
                     });
@@ -1174,7 +1184,8 @@ impl StorageTabController {
                                 ui.close();
                             }
                             if ui.button("Copy Path").clicked() {
-                                copy_path = Some(tree.full_path(nid).to_string_lossy().into_owned());
+                                copy_path =
+                                    Some(tree.full_path(nid).to_string_lossy().into_owned());
                                 ui.close();
                             }
                             if nid != 0 {
@@ -1341,7 +1352,8 @@ impl StorageTabController {
                                 ui.close();
                             }
                             if ui.button("Copy Path").clicked() {
-                                copy_path = Some(tree.full_path(nid).to_string_lossy().into_owned());
+                                copy_path =
+                                    Some(tree.full_path(nid).to_string_lossy().into_owned());
                                 ui.close();
                             }
                         });
@@ -1488,7 +1500,10 @@ impl StorageTabController {
                     }
                 });
 
-            ui.checkbox(&mut self.dup_options.include_system, "Include System Folders");
+            ui.checkbox(
+                &mut self.dup_options.include_system,
+                "Include System Folders",
+            );
 
             if self.dup_scanning {
                 ui.spinner();
@@ -1558,10 +1573,12 @@ impl StorageTabController {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (gidx, group) in self.dup_groups.iter().enumerate() {
                 if !query.is_empty()
-                    && !group
-                        .files
-                        .iter()
-                        .any(|f| f.path.to_string_lossy().to_ascii_lowercase().contains(&query))
+                    && !group.files.iter().any(|f| {
+                        f.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&query)
+                    })
                 {
                     continue;
                 }
@@ -1569,10 +1586,13 @@ impl StorageTabController {
                 theme::panel_frame().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Wasted: {}", format_bytes(group.wasted_bytes())))
-                                .strong()
-                                .monospace()
-                                .color(theme::STATUS_WARN),
+                            RichText::new(format!(
+                                "Wasted: {}",
+                                format_bytes(group.wasted_bytes())
+                            ))
+                            .strong()
+                            .monospace()
+                            .color(theme::STATUS_WARN),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -1657,7 +1677,9 @@ impl StorageTabController {
                         action: StorageConfirmAction::RecycleDupExtras(gidx),
                         title: "Recycle Duplicate Copies?".into(),
                         target_label: format!("Keep newest: {keep_path}"),
-                        detail: format!("Move {extras} older copy(ies) ({reclaim}) to Recycle Bin."),
+                        detail: format!(
+                            "Move {extras} older copy(ies) ({reclaim}) to Recycle Bin."
+                        ),
                         is_critical_path: group.files[1..]
                             .iter()
                             .any(|f| scanner::is_critical_windows_path(&f.path)),
@@ -1691,7 +1713,10 @@ impl StorageTabController {
                     .color(theme::TEXT_SECONDARY),
                 );
             }
-            ui.checkbox(&mut self.state.show_system_components, "Show System Components");
+            ui.checkbox(
+                &mut self.state.show_system_components,
+                "Show System Components",
+            );
             if ui.small_button("Refresh List").clicked() {
                 self.state.programs_loaded = false;
                 self.ensure_programs_loaded(ctx);
@@ -1729,7 +1754,14 @@ impl StorageTabController {
             .column(Column::initial(100.0).at_least(70.0))
             .column(Column::initial(150.0).at_least(130.0))
             .header(22.0, |mut header| {
-                for h in ["Program", "Publisher", "Version", "Est. Size", "Source", "Actions"] {
+                for h in [
+                    "Program",
+                    "Publisher",
+                    "Version",
+                    "Est. Size",
+                    "Source",
+                    "Actions",
+                ] {
                     header.col(|ui| {
                         ui.strong(h);
                     });
@@ -1849,8 +1881,10 @@ impl StorageTabController {
 
         if execute {
             match modal.action {
-                StorageConfirmAction::RecycleNode(nid) | StorageConfirmAction::PermanentDeleteNode(nid) => {
-                    let permanent = matches!(modal.action, StorageConfirmAction::PermanentDeleteNode(_));
+                StorageConfirmAction::RecycleNode(nid)
+                | StorageConfirmAction::PermanentDeleteNode(nid) => {
+                    let permanent =
+                        matches!(modal.action, StorageConfirmAction::PermanentDeleteNode(_));
                     if let Some(tree) = &self.state.tree {
                         let path = tree.full_path(nid);
                         let is_dir = tree.nodes.get(nid).is_some_and(|n| n.is_dir);
@@ -1894,7 +1928,10 @@ impl StorageTabController {
                                 Some(repaint),
                             );
                             self.state.status_message = Some((
-                                format!("Recycling {} duplicate copy(ies)...", group.files.len() - 1),
+                                format!(
+                                    "Recycling {} duplicate copy(ies)...",
+                                    group.files.len() - 1
+                                ),
                                 false,
                             ));
                         }

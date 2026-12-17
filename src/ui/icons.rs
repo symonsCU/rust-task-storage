@@ -50,21 +50,33 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color
     match icon {
         UiIcon::ChevronRight => {
             painter.line_segment(
-                [Pos2::new(c.x - s * 0.4, c.y - s * 0.75), Pos2::new(c.x + s * 0.45, c.y)],
+                [
+                    Pos2::new(c.x - s * 0.4, c.y - s * 0.75),
+                    Pos2::new(c.x + s * 0.45, c.y),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(c.x + s * 0.45, c.y), Pos2::new(c.x - s * 0.4, c.y + s * 0.75)],
+                [
+                    Pos2::new(c.x + s * 0.45, c.y),
+                    Pos2::new(c.x - s * 0.4, c.y + s * 0.75),
+                ],
                 stroke,
             );
         }
         UiIcon::ChevronDown => {
             painter.line_segment(
-                [Pos2::new(c.x - s * 0.75, c.y - s * 0.4), Pos2::new(c.x, c.y + s * 0.45)],
+                [
+                    Pos2::new(c.x - s * 0.75, c.y - s * 0.4),
+                    Pos2::new(c.x, c.y + s * 0.45),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(c.x, c.y + s * 0.45), Pos2::new(c.x + s * 0.75, c.y - s * 0.4)],
+                [
+                    Pos2::new(c.x, c.y + s * 0.45),
+                    Pos2::new(c.x + s * 0.75, c.y - s * 0.4),
+                ],
                 stroke,
             );
         }
@@ -87,11 +99,17 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color
             );
             painter.rect_stroke(doc, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
             painter.line_segment(
-                [Pos2::new(c.x - s * 0.4, c.y - s * 0.2), Pos2::new(c.x + s * 0.4, c.y - s * 0.2)],
+                [
+                    Pos2::new(c.x - s * 0.4, c.y - s * 0.2),
+                    Pos2::new(c.x + s * 0.4, c.y - s * 0.2),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(c.x - s * 0.4, c.y + s * 0.25), Pos2::new(c.x + s * 0.4, c.y + s * 0.25)],
+                [
+                    Pos2::new(c.x - s * 0.4, c.y + s * 0.25),
+                    Pos2::new(c.x + s * 0.4, c.y + s * 0.25),
+                ],
                 stroke,
             );
         }
@@ -105,14 +123,24 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color
                 Pos2::new(c.x - s * 0.42, c.y - s * 0.85),
                 Pos2::new(c.x + s * 0.42, c.y - s * 0.05),
             );
-            painter.rect_stroke(shackle, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                shackle,
+                CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
         UiIcon::Drive => {
             let box_r = Rect::from_min_max(
                 Pos2::new(c.x - s * 0.95, c.y - s * 0.55),
                 Pos2::new(c.x + s * 0.95, c.y + s * 0.55),
             );
-            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                box_r,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             painter.circle_filled(Pos2::new(c.x + s * 0.5, c.y), 1.5, color);
         }
         UiIcon::Search => {
@@ -128,7 +156,10 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color
         }
         UiIcon::Trash => {
             painter.line_segment(
-                [Pos2::new(c.x - s * 0.8, c.y - s * 0.55), Pos2::new(c.x + s * 0.8, c.y - s * 0.55)],
+                [
+                    Pos2::new(c.x - s * 0.8, c.y - s * 0.55),
+                    Pos2::new(c.x + s * 0.8, c.y - s * 0.55),
+                ],
                 stroke,
             );
             let bin = Rect::from_min_max(

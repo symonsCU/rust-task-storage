@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, LUID, TRUE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, LUID, TRUE};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
     LUID_AND_ATTRIBUTES, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
@@ -12,10 +10,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, GetProcessTimes, IsProcessCritical,
-    OpenProcess, OpenProcessToken, SetPriorityClass, SetProcessInformation, TerminateProcess,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_TERMINATE, ProcessPowerThrottling,
+    OpenProcess, OpenProcessToken, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    TerminateProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
 };
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -36,11 +34,13 @@ use crate::telemetry::nt_sys::{
 
 pub fn is_process_elevated() -> bool {
     let mut token = null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle and `&mut token` is a valid out-pointer.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return false;
     }
     let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut ret_len = 0u32;
+    // SAFETY: `token` is a valid open token handle and `elev` matches `size_of::<TOKEN_ELEVATION>()`.
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -50,12 +50,14 @@ pub fn is_process_elevated() -> bool {
             &mut ret_len,
         )
     };
+    // SAFETY: `token` is an open handle owned by this function.
     unsafe { CloseHandle(token) };
     ok != 0 && elev.TokenIsElevated != 0
 }
 
 pub fn enable_debug_privilege_if_elevated() {
     let mut token = null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle and `&mut token` is a valid out-pointer.
     if unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
@@ -66,7 +68,9 @@ pub fn enable_debug_privilege_if_elevated() {
     {
         return;
     }
+    // SAFETY: `LUID` is a plain C struct where all-zeroes is a valid initial state.
     let mut luid: LUID = unsafe { zeroed() };
+    // SAFETY: `SE_DEBUG_NAME` is a static NUL-terminated UTF-16 string and `&mut luid` is valid.
     if unsafe { LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &mut luid) } != 0 {
         let tp = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
@@ -75,10 +79,19 @@ pub fn enable_debug_privilege_if_elevated() {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
+        // SAFETY: `token` is an open token handle with `TOKEN_ADJUST_PRIVILEGES` and `tp` is valid.
         unsafe {
-            AdjustTokenPrivileges(token, 0, &tp, size_of::<TOKEN_PRIVILEGES>() as u32, null_mut(), null_mut());
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &tp,
+                size_of::<TOKEN_PRIVILEGES>() as u32,
+                null_mut(),
+                null_mut(),
+            );
         }
     }
+    // SAFETY: `token` is an open handle owned by this function.
     unsafe { CloseHandle(token) };
 }
 
@@ -89,7 +102,10 @@ fn resolve_effective_name<'a>(path: Option<&'a str>, fallback_name: &'a str) -> 
 }
 
 fn verify_create_time(handle: windows_sys::Win32::Foundation::HANDLE, expected: u64) -> bool {
-    let (mut create, mut exit, mut kernel, mut user) = unsafe { (zeroed(), zeroed(), zeroed(), zeroed()) };
+    // SAFETY: `FILETIME` is a plain C struct where all-zeroes is a valid initial state.
+    let (mut create, mut exit, mut kernel, mut user) =
+        unsafe { (zeroed(), zeroed(), zeroed(), zeroed()) };
+    // SAFETY: `handle` is an open process handle and all four `FILETIME` out-pointers are valid.
     if unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) } == 0 {
         return false;
     }
@@ -104,13 +120,24 @@ fn check_policy_and_toctou(
     scratch: &mut Vec<u64>,
     is_elevated: bool,
 ) -> Result<windows_sys::Win32::Foundation::HANDLE, ActionOutcome> {
+    // SAFETY: `GetCurrentProcessId` takes no pointers and always succeeds.
     let self_pid = unsafe { GetCurrentProcessId() };
     if key.pid == self_pid || key.pid == 0 || key.pid == 4 {
-        return Err(ActionOutcome::Error("Protected core system process cannot be modified.".to_owned()));
+        return Err(ActionOutcome::Error(
+            "Protected core system process cannot be modified.".to_owned(),
+        ));
     }
 
-    let handle = unsafe { OpenProcess(desired_access | PROCESS_QUERY_LIMITED_INFORMATION, 0, key.pid) };
+    // SAFETY: `OpenProcess` returns a handle owned by this function or null on failure.
+    let handle = unsafe {
+        OpenProcess(
+            desired_access | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            key.pid,
+        )
+    };
     if handle.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's last-error code.
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if err == ERROR_ACCESS_DENIED {
             return Err(if is_elevated {
@@ -132,6 +159,7 @@ fn check_policy_and_toctou(
     }
 
     if !verify_create_time(handle, key.create_time_100ns) {
+        // SAFETY: `handle` is an open process handle owned by this function.
         unsafe { CloseHandle(handle) };
         return Err(ActionOutcome::PidMismatch(format!(
             "PID {} was recycled before action could run.",
@@ -140,6 +168,7 @@ fn check_policy_and_toctou(
     }
 
     let mut crit = 0i32;
+    // SAFETY: `handle` is an open process handle and `&mut crit` is a valid `BOOL` out-pointer.
     let is_crit = if unsafe { IsProcessCritical(handle, &mut crit) } != 0 {
         Some(crit != 0)
     } else {
@@ -147,6 +176,7 @@ fn check_policy_and_toctou(
     };
 
     let Ok(procs) = query_all_processes(scratch) else {
+        // SAFETY: `handle` is an open process handle owned by this function.
         unsafe { CloseHandle(handle) };
         return Err(ActionOutcome::Error(
             "Failed to verify process policy metadata.".to_owned(),
@@ -156,6 +186,7 @@ fn check_policy_and_toctou(
         p.pid == key.pid
             && (key.create_time_100ns == 0 || p.create_time_100ns == key.create_time_100ns)
     }) else {
+        // SAFETY: `handle` is an open process handle owned by this function.
         unsafe { CloseHandle(handle) };
         return Err(ActionOutcome::PidMismatch(format!(
             "Process PID {} exited or was recycled before policy check.",
@@ -175,9 +206,11 @@ fn check_policy_and_toctou(
         is_crit,
     ) == TerminationPolicy::Blocked
     {
+        // SAFETY: `handle` is an open process handle owned by this function.
         unsafe { CloseHandle(handle) };
         return Err(ActionOutcome::Error(
-            "Critical Windows process cannot be modified (would cause system instability).".to_owned(),
+            "Critical Windows process cannot be modified (would cause system instability)."
+                .to_owned(),
         ));
     }
 
@@ -217,6 +250,7 @@ fn set_eco_mode(
     let target_prio = if enable {
         IDLE_PRIORITY_CLASS
     } else {
+        // SAFETY: `handle` is an open process handle.
         let cur = unsafe { GetPriorityClass(handle) };
         if cur == IDLE_PRIORITY_CLASS || cur == 0 {
             NORMAL_PRIORITY_CLASS
@@ -225,6 +259,7 @@ fn set_eco_mode(
         }
     };
 
+    // SAFETY: `handle` is an open process handle with `PROCESS_SET_INFORMATION`.
     let prio_ok = unsafe { SetPriorityClass(handle, target_prio) } != 0;
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: 1,
@@ -235,6 +270,7 @@ fn set_eco_mode(
             0
         },
     };
+    // SAFETY: `handle` is an open process handle and `state` matches `ProcessPowerThrottling` size.
     let eco_ok = unsafe {
         SetProcessInformation(
             handle,
@@ -244,6 +280,7 @@ fn set_eco_mode(
         )
     } != 0;
 
+    // SAFETY: `handle` is an open process handle owned by this function.
     unsafe { CloseHandle(handle) };
 
     match (prio_ok, eco_ok) {
@@ -290,6 +327,7 @@ fn hwnd_belongs_to_pid(hwnd: HWND, expected_pid: u32) -> bool {
         return false;
     }
     let mut win_pid = 0u32;
+    // SAFETY: `hwnd` is non-null and `&mut win_pid` is a valid out-pointer.
     unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
     if win_pid == 0 {
         return false;
@@ -298,9 +336,11 @@ fn hwnd_belongs_to_pid(hwnd: HWND, expected_pid: u32) -> bool {
         return true;
     }
     let mut class_buf = [0u16; 64];
+    // SAFETY: `hwnd` is non-null and `class_buf` has 64 `u16` elements.
     let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
     if len > 0 && wide_slice_to_string(&class_buf[..len as usize]) == "ApplicationFrameWindow" {
         let mut state = (expected_pid, false);
+        // SAFETY: `state` outlives `EnumChildWindows`, which synchronously invokes `check_core_window_pid`.
         unsafe {
             EnumChildWindows(
                 hwnd,
@@ -329,6 +369,7 @@ fn graceful_close(
         Ok(h) => h,
         Err(e) => return e,
     };
+    // SAFETY: `handle` is an open process handle owned by this function.
     unsafe { CloseHandle(handle) };
 
     if !hwnd_belongs_to_pid(hwnd as HWND, key.pid) {
@@ -338,6 +379,7 @@ fn graceful_close(
         ));
     }
 
+    // SAFETY: `hwnd` was verified to belong to `key.pid` and `WM_CLOSE` takes no pointers.
     let ok = unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) } != 0;
     if ok {
         ActionOutcome::Success(format!("Sent close request to PID {}.", key.pid))
@@ -347,16 +389,14 @@ fn graceful_close(
 }
 
 fn force_kill(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> ActionOutcome {
-    let handle = match check_policy_and_toctou(
-        key,
-        PROCESS_TERMINATE | SYNCHRONIZE,
-        scratch,
-        is_elevated,
-    ) {
-        Ok(h) => h,
-        Err(e) => return e,
-    };
+    let handle =
+        match check_policy_and_toctou(key, PROCESS_TERMINATE | SYNCHRONIZE, scratch, is_elevated) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+    // SAFETY: `handle` is an open process handle with `PROCESS_TERMINATE`.
     let ok = unsafe { TerminateProcess(handle, 1) } != 0;
+    // SAFETY: `handle` is an open process handle owned by this function.
     unsafe { CloseHandle(handle) };
 
     if ok {
@@ -387,9 +427,7 @@ fn is_eligible_straggler(
 fn should_abort_tree_on_root_outcome(outcome: &ActionOutcome) -> bool {
     matches!(
         outcome,
-        ActionOutcome::Error(_)
-            | ActionOutcome::ProtectedPpl(_)
-            | ActionOutcome::RequiresAdmin(_)
+        ActionOutcome::Error(_) | ActionOutcome::ProtectedPpl(_) | ActionOutcome::RequiresAdmin(_)
     )
 }
 
@@ -400,6 +438,7 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
         return ActionOutcome::Error("Failed to snapshot process tree.".to_owned());
     };
 
+    // SAFETY: `GetCurrentProcessId` takes no pointers and always succeeds.
     let self_pid = unsafe { GetCurrentProcessId() };
     let Some(root) = procs.iter().find(|p| p.pid == key.pid) else {
         return ActionOutcome::PidMismatch(format!("PID {} already exited.", key.pid));
@@ -408,7 +447,8 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
         return ActionOutcome::PidMismatch(format!("PID {} was recycled.", key.pid));
     }
 
-    let root_path = query_process_image_path_nt(root.pid).map(|p| nt_path_to_dos_path(&p).unwrap_or(p));
+    let root_path =
+        query_process_image_path_nt(root.pid).map(|p| nt_path_to_dos_path(&p).unwrap_or(p));
     let root_name = resolve_effective_name(root_path.as_deref(), &root.name);
     if evaluate_policy(
         root.pid,
@@ -526,7 +566,10 @@ fn end_tree(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> Actio
             return err;
         }
     }
-    ActionOutcome::Success(format!("Ended {killed} process(es) in tree (PID {}).", key.pid))
+    ActionOutcome::Success(format!(
+        "Ended {killed} process(es) in tree (PID {}).",
+        key.pid
+    ))
 }
 
 fn open_folder(path: &str) -> ActionOutcome {
@@ -537,15 +580,12 @@ fn open_folder(path: &str) -> ActionOutcome {
     }
 }
 
-fn restart_explorer(
-    key: ProcessKey,
-    scratch: &mut Vec<u64>,
-    is_elevated: bool,
-) -> ActionOutcome {
+fn restart_explorer(key: ProcessKey, scratch: &mut Vec<u64>, is_elevated: bool) -> ActionOutcome {
     let res = force_kill(key, scratch, is_elevated);
     if matches!(res, ActionOutcome::Success(_)) {
         let verb = to_wide_null("open");
         let file = to_wide_null("explorer.exe");
+        // SAFETY: `verb` and `file` are NUL-terminated UTF-16 strings valid for `ShellExecuteW`.
         let _ = unsafe {
             ShellExecuteW(
                 null_mut(),
@@ -565,10 +605,13 @@ fn restart_explorer(
 /// Runs UAC elevation off the UI thread so the UI never freezes while the UAC prompt is open.
 pub fn restart_as_admin(hwnd: isize) -> ActionOutcome {
     let Ok(exe) = std::env::current_exe() else {
-        return ActionOutcome::ElevationCanceledOrFailed("Could not locate current executable.".to_owned());
+        return ActionOutcome::ElevationCanceledOrFailed(
+            "Could not locate current executable.".to_owned(),
+        );
     };
     let verb = to_wide_null("runas");
     let file = to_wide_null(&exe.to_string_lossy());
+    // SAFETY: `verb` and `file` are NUL-terminated UTF-16 strings valid for `ShellExecuteW`.
     let ret = unsafe {
         ShellExecuteW(
             hwnd as HWND,
@@ -593,7 +636,13 @@ pub fn restart_as_admin(hwnd: isize) -> ActionOutcome {
 mod tests {
     use super::*;
 
-    fn sample_proc(pid: u32, ppid: u32, session_id: u32, create_time_100ns: u64, name: &str) -> RawProcessSample {
+    fn sample_proc(
+        pid: u32,
+        ppid: u32,
+        session_id: u32,
+        create_time_100ns: u64,
+        name: &str,
+    ) -> RawProcessSample {
         RawProcessSample {
             pid,
             ppid,
@@ -614,9 +663,15 @@ mod tests {
     fn resolve_effective_name_falls_back_to_snapshot_name() {
         assert_eq!(resolve_effective_name(None, "Registry"), "Registry");
         assert_eq!(resolve_effective_name(Some(""), "smss.exe"), "smss.exe");
-        assert_eq!(resolve_effective_name(Some(r"C:\Windows\"), "app.exe"), "app.exe");
         assert_eq!(
-            resolve_effective_name(Some(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe"), "fallback.exe"),
+            resolve_effective_name(Some(r"C:\Windows\"), "app.exe"),
+            "app.exe"
+        );
+        assert_eq!(
+            resolve_effective_name(
+                Some(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe"),
+                "fallback.exe"
+            ),
             "svchost.exe"
         );
     }
@@ -628,23 +683,43 @@ mod tests {
 
         // Valid child spawned after parent creation
         let valid_child = sample_proc(2000, 1000, 1, 5100, "worker.exe");
-        assert!(is_eligible_straggler(&valid_child, &tree_create_by_pid, self_pid));
+        assert!(is_eligible_straggler(
+            &valid_child,
+            &tree_create_by_pid,
+            self_pid
+        ));
 
         // Recycled PID lookalike: create_time < parent's create_time
         let older_recycled = sample_proc(2001, 1000, 1, 4999, "unrelated.exe");
-        assert!(!is_eligible_straggler(&older_recycled, &tree_create_by_pid, self_pid));
+        assert!(!is_eligible_straggler(
+            &older_recycled,
+            &tree_create_by_pid,
+            self_pid
+        ));
 
         // Protected core process must never be swept
         let blocked_child = sample_proc(2002, 1000, 0, 5200, "lsass.exe");
-        assert!(!is_eligible_straggler(&blocked_child, &tree_create_by_pid, self_pid));
+        assert!(!is_eligible_straggler(
+            &blocked_child,
+            &tree_create_by_pid,
+            self_pid
+        ));
 
         // Self PID must never be swept
         let self_child = sample_proc(self_pid, 1000, 1, 5200, "self.exe");
-        assert!(!is_eligible_straggler(&self_child, &tree_create_by_pid, self_pid));
+        assert!(!is_eligible_straggler(
+            &self_child,
+            &tree_create_by_pid,
+            self_pid
+        ));
 
         // Already in tree -> skip
         let already_in_tree = sample_proc(1000, 1000, 1, 5000, "parent.exe");
-        assert!(!is_eligible_straggler(&already_in_tree, &tree_create_by_pid, self_pid));
+        assert!(!is_eligible_straggler(
+            &already_in_tree,
+            &tree_create_by_pid,
+            self_pid
+        ));
     }
 
     #[test]
@@ -672,7 +747,10 @@ mod tests {
         let procs = query_all_processes(&mut scratch).unwrap();
         let self_sample = procs.iter().find(|p| p.pid == std::process::id()).unwrap();
         assert!(!hwnd_belongs_to_pid(std::ptr::null_mut(), self_sample.pid));
-        assert!(!hwnd_belongs_to_pid(0xDEAD_BEEFisize as HWND, self_sample.pid));
+        assert!(!hwnd_belongs_to_pid(
+            0xDEAD_BEEFisize as HWND,
+            self_sample.pid
+        ));
 
         let mut child = std::process::Command::new("cmd.exe")
             .args(["/c", "ping", "-n", "10", "127.0.0.1", ">nul"])
@@ -715,10 +793,20 @@ mod tests {
 
     #[test]
     fn end_tree_aborts_on_root_failure_and_continues_on_pid_mismatch() {
-        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::Error("critical".into())));
-        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::ProtectedPpl("ppl".into())));
-        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::RequiresAdmin("admin".into())));
-        assert!(!should_abort_tree_on_root_outcome(&ActionOutcome::PidMismatch("exited".into())));
-        assert!(!should_abort_tree_on_root_outcome(&ActionOutcome::Success("ok".into())));
+        assert!(should_abort_tree_on_root_outcome(&ActionOutcome::Error(
+            "critical".into()
+        )));
+        assert!(should_abort_tree_on_root_outcome(
+            &ActionOutcome::ProtectedPpl("ppl".into())
+        ));
+        assert!(should_abort_tree_on_root_outcome(
+            &ActionOutcome::RequiresAdmin("admin".into())
+        ));
+        assert!(!should_abort_tree_on_root_outcome(
+            &ActionOutcome::PidMismatch("exited".into())
+        ));
+        assert!(!should_abort_tree_on_root_outcome(&ActionOutcome::Success(
+            "ok".into()
+        )));
     }
 }

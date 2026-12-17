@@ -151,6 +151,7 @@ pub fn nt_path_to_dos_path(nt_path: &str) -> Option<String> {
         return None;
     }
 
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of available drive letters.
     let drive_mask = unsafe { GetLogicalDrives() };
     let mut devices = Vec::new();
     let mut buf = [0u16; 512];
@@ -162,6 +163,7 @@ pub fn nt_path_to_dos_path(nt_path: &str) -> Option<String> {
         let letter = (b'A' + bit as u8) as char;
         let drive_str = format!("{letter}:");
         let drive_w = to_wide_null(&drive_str);
+        // SAFETY: `drive_w` is NUL-terminated UTF-16 and `buf` has length `buf.len()` in `u16` elements.
         let len = unsafe { QueryDosDeviceW(drive_w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
         if len > 0 {
             let target = wide_slice_to_string(&buf[..len as usize]);
@@ -192,6 +194,7 @@ pub fn open_in_explorer(path: &str, select_file: bool) -> Result<(), String> {
     let file = to_wide_null("explorer.exe");
     let params = to_wide_null(&arg);
 
+    // SAFETY: `verb`, `file`, and `params` are NUL-terminated UTF-16 strings valid for the call.
     let ret = unsafe {
         ShellExecuteW(
             null_mut(),
@@ -216,6 +219,7 @@ pub fn apply_win11_dwm_chrome(hwnd: isize) {
     }
     let dark: i32 = 1;
     let round: i32 = DWMWCP_ROUND;
+    // SAFETY: `hwnd` is non-zero; `dark` and `round` are valid `i32` values matching `size_of::<i32>()`.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd as HWND,
@@ -259,7 +263,10 @@ mod tests {
     #[test]
     fn expand_env_strings_handles_defined_missing_and_unclosed() {
         assert_eq!(expand_env_strings("plain\\path.exe"), "plain\\path.exe");
-        assert_eq!(expand_env_strings("%MISSING_VAR_XYZ_123%\\app.exe"), "%MISSING_VAR_XYZ_123%\\app.exe");
+        assert_eq!(
+            expand_env_strings("%MISSING_VAR_XYZ_123%\\app.exe"),
+            "%MISSING_VAR_XYZ_123%\\app.exe"
+        );
         assert_eq!(expand_env_strings("unclosed%TRAILING"), "unclosed%TRAILING");
         assert_eq!(expand_env_strings("%%"), "%%");
 
@@ -340,13 +347,22 @@ mod tests {
         let devices = vec![("C:".to_owned(), r"\Device\HarddiskVolume1".to_owned())];
         let sys_root = Some(r"C:\Windows");
 
-        assert_eq!(map_nt_path_with_devices(r"C:\中文\app.exe", sys_root, &devices), None);
+        assert_eq!(
+            map_nt_path_with_devices(r"C:\中文\app.exe", sys_root, &devices),
+            None
+        );
         assert_eq!(nt_path_to_dos_path(r"C:\中文\app.exe"), None);
 
-        assert_eq!(map_nt_path_with_devices(r"C:\ユーザー\app.exe", sys_root, &devices), None);
+        assert_eq!(
+            map_nt_path_with_devices(r"C:\ユーザー\app.exe", sys_root, &devices),
+            None
+        );
         assert_eq!(nt_path_to_dos_path(r"C:\ユーザー\app.exe"), None);
 
-        assert_eq!(map_nt_path_with_devices(r"C:\😀\app.exe", sys_root, &devices), None);
+        assert_eq!(
+            map_nt_path_with_devices(r"C:\😀\app.exe", sys_root, &devices),
+            None
+        );
         assert_eq!(nt_path_to_dos_path(r"C:\😀\app.exe"), None);
 
         assert_eq!(
@@ -372,7 +388,10 @@ mod tests {
         let dos = nt_path_to_dos_path(&nt).expect("nt_path_to_dos_path should resolve self");
         let bytes = dos.as_bytes();
         assert!(
-            bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\',
             "expected DOS drive path, got {dos}"
         );
     }

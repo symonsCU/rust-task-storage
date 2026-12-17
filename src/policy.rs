@@ -18,11 +18,7 @@ const SESSION0_CORE_NAMES: &[&str] = &[
     "fontdrvhost.exe",
 ];
 
-const INTERACTIVE_CORE_NAMES: &[&str] = &[
-    "csrss.exe",
-    "winlogon.exe",
-    "fontdrvhost.exe",
-];
+const INTERACTIVE_CORE_NAMES: &[&str] = &["csrss.exe", "winlogon.exe", "fontdrvhost.exe"];
 
 const WARN_STRONG_NAMES: &[&str] = &[
     "dwm.exe",
@@ -109,7 +105,13 @@ mod tests {
 
     #[test]
     fn blocks_kernel_minimal_but_allows_vmmem() {
-        for name in ["Registry", "Secure System", "MemCompression", "Memory Compression", "smss.exe"] {
+        for name in [
+            "Registry",
+            "Secure System",
+            "MemCompression",
+            "Memory Compression",
+            "smss.exe",
+        ] {
             assert_eq!(
                 evaluate_policy(100, 4, 0, 1234, name, None, None),
                 TerminationPolicy::Blocked,
@@ -137,11 +139,27 @@ mod tests {
             TerminationPolicy::Blocked
         );
         assert_eq!(
-            evaluate_policy(602, 500, 1, 1234, "csrss.exe", Some(r"\Device\HarddiskVolume3\Windows\System32\csrss.exe"), None),
+            evaluate_policy(
+                602,
+                500,
+                1,
+                1234,
+                "csrss.exe",
+                Some(r"\Device\HarddiskVolume3\Windows\System32\csrss.exe"),
+                None
+            ),
             TerminationPolicy::Blocked
         );
         assert_eq!(
-            evaluate_policy(603, 500, 1, 1234, "csrss.exe", Some(r"C:\Users\DemoUser\Downloads\csrss.exe"), None),
+            evaluate_policy(
+                603,
+                500,
+                1,
+                1234,
+                "csrss.exe",
+                Some(r"C:\Users\DemoUser\Downloads\csrss.exe"),
+                None
+            ),
             TerminationPolicy::Allowed
         );
     }
@@ -164,7 +182,12 @@ mod tests {
 
     #[test]
     fn blocks_session0_core_services_regardless_of_path_presence() {
-        for name in ["services.exe", "wininit.exe", "lsaiso.exe", "fontdrvhost.exe"] {
+        for name in [
+            "services.exe",
+            "wininit.exe",
+            "lsaiso.exe",
+            "fontdrvhost.exe",
+        ] {
             assert_eq!(
                 evaluate_policy(700, 500, 0, 1234, name, None, None),
                 TerminationPolicy::Blocked,
