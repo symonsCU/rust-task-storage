@@ -35,10 +35,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Cargo Deny
         uses: EmbarkStudios/cargo-deny-action@v2
-      - name: Cargo Audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
   secret-scan:
     runs-on: ubuntu-latest
