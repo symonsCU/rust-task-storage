@@ -30,7 +30,7 @@ use nt_sys::{
     query_all_processes, query_process_image_path_nt, query_system_cpu_times, SysCpuTimes,
 };
 use pdh::PdhCollector;
-use system::{query_memory_stats, query_physical_net_octets, query_window_snapshot};
+use system::{query_memory_stats, query_window_snapshot, PhysicalNetPoller};
 
 #[derive(Copy, Clone, Default)]
 struct PrevProcSample {
@@ -95,9 +95,11 @@ struct SamplerState {
     nt_scratch: Vec<u64>,
     pdh: Option<PdhCollector>,
     prev_sys_cpu: Option<SysCpuTimes>,
+    net_poller: PhysicalNetPoller,
     prev_net: Option<(u64, u64)>,
     prev_tick_at: Option<Instant>,
     prev_procs: HashMap<ProcessKey, PrevProcSample>,
+    next_prev_procs: HashMap<ProcessKey, PrevProcSample>,
     meta_cache: HashMap<ProcessKey, CachedMeta>,
     selected_key: Option<ProcessKey>,
     force_meta_keys: HashSet<ProcessKey>,
@@ -118,9 +120,11 @@ impl SamplerState {
             nt_scratch: Vec::new(),
             pdh: PdhCollector::new(),
             prev_sys_cpu: None,
+            net_poller: PhysicalNetPoller::default(),
             prev_net: None,
             prev_tick_at: None,
             prev_procs: HashMap::with_capacity(300),
+            next_prev_procs: HashMap::with_capacity(300),
             meta_cache: HashMap::with_capacity(300),
             selected_key: None,
             force_meta_keys: HashSet::new(),
@@ -132,7 +136,7 @@ impl SamplerState {
     fn rebaseline(&mut self, now: Instant) {
         self.prev_tick_at = Some(now);
         self.prev_sys_cpu = Some(query_system_cpu_times());
-        self.prev_net = query_physical_net_octets();
+        self.prev_net = self.net_poller.sample();
         if let Some(pdh) = &mut self.pdh {
             pdh.reprime();
         }
@@ -251,7 +255,7 @@ impl SamplerState {
             Some(self.pdh.as_mut().map(|p| p.sample()).unwrap_or_default())
         };
 
-        let (net_rx_bps, net_tx_bps) = match query_physical_net_octets() {
+        let (net_rx_bps, net_tx_bps) = match self.net_poller.sample() {
             Some(cur) => {
                 let rates = if stale_gap {
                     (0, 0)
@@ -299,7 +303,7 @@ impl SamplerState {
         self.vitals.net_tx_bps = net_tx_bps;
         self.vitals.hung_window_count = win_snap.hung_window_count;
 
-        let mut next_prev_procs = HashMap::with_capacity(raw_procs.len());
+        self.next_prev_procs.clear();
         let mut entries = Vec::with_capacity(raw_procs.len());
         let mut top_cpu: Option<(Box<str>, f32)> = None;
         let mut top_disk: Option<(Box<str>, u64)> = None;
@@ -385,7 +389,7 @@ impl SamplerState {
                 .unwrap_or(0);
             let single_core_pct = (ema_cpu * logical_cpus as f32).clamp(0.0, 100.0);
 
-            next_prev_procs.insert(
+            self.next_prev_procs.insert(
                 key,
                 PrevProcSample {
                     cpu_time_100ns: raw.cpu_time_100ns,
@@ -493,7 +497,7 @@ impl SamplerState {
             entries.push(entry);
         }
 
-        self.prev_procs = next_prev_procs;
+        std::mem::swap(&mut self.prev_procs, &mut self.next_prev_procs);
         self.meta_cache
             .retain(|k, _| self.prev_procs.contains_key(k));
 

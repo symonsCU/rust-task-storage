@@ -7,9 +7,10 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP, DWM_CLOAKED_INHERITED,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2Ex, MibIfTableNormal, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+    FreeMibTable, GetIfEntry2, GetIfTable2Ex, MibIfTableNormal, IF_TYPE_SOFTWARE_LOOPBACK,
+    MIB_IF_ROW2, MIB_IF_TABLE2,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -62,38 +63,89 @@ pub fn query_memory_stats() -> MemoryStats {
     out
 }
 
-/// Sums InOctets + OutOctets strictly across operational physical hardware NICs
-/// (`HardwareInterface != 0 && FilterInterface == 0`), avoiding WSL vSwitch and WAN Miniport double-counting.
-pub fn query_physical_net_octets() -> Option<(u64, u64)> {
-    let mut table: *mut MIB_IF_TABLE2 = null_mut();
-    // SAFETY: `&mut table` is a valid out-pointer for `GetIfTable2Ex`.
-    if unsafe { GetIfTable2Ex(MibIfTableNormal, &mut table) } != 0 || table.is_null() {
-        return None;
-    }
+/// Cached physical NIC LUID poller: avoids calling `GetIfTable2Ex` across all virtual/filter
+/// interfaces on every 1 Hz tick, using `GetIfEntry2` on just the active hardware NICs instead.
+#[derive(Default)]
+pub struct PhysicalNetPoller {
+    luids: Vec<u64>,
+    ticks_since_refresh: u32,
+}
 
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    // SAFETY: `table` is non-null from `GetIfTable2Ex`, `NumEntries` bounds `Table`, and `FreeMibTable` frees it.
-    unsafe {
-        let count = (*table).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
-        for row in rows {
+impl PhysicalNetPoller {
+    const REFRESH_INTERVAL_TICKS: u32 = 30;
+
+    pub fn sample(&mut self) -> Option<(u64, u64)> {
+        if self.luids.is_empty() || self.ticks_since_refresh >= Self::REFRESH_INTERVAL_TICKS {
+            return self.refresh_and_sum();
+        }
+        self.ticks_since_refresh += 1;
+
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        for &luid in &self.luids {
+            // SAFETY: `MIB_IF_ROW2` is a plain C struct where all-zeroes is a valid initial state.
+            let mut row: MIB_IF_ROW2 = unsafe { zeroed() };
+            row.InterfaceLuid = NET_LUID_LH { Value: luid };
+            // SAFETY: `row.InterfaceLuid` is initialized and `&mut row` is a valid out-pointer.
+            if unsafe { GetIfEntry2(&mut row) } != 0 {
+                return self.refresh_and_sum();
+            }
             let flags = row.InterfaceAndOperStatusFlags._bitfield;
             let is_hardware = (flags & 0x01) != 0;
             let is_filter = (flags & 0x02) != 0;
-            if row.OperStatus == IfOperStatusUp
-                && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
-                && is_hardware
-                && !is_filter
+            if row.OperStatus != IfOperStatusUp
+                || row.Type == IF_TYPE_SOFTWARE_LOOPBACK
+                || !is_hardware
+                || is_filter
             {
-                rx = rx.saturating_add(row.InOctets);
-                tx = tx.saturating_add(row.OutOctets);
+                return self.refresh_and_sum();
             }
+            rx = rx.saturating_add(row.InOctets);
+            tx = tx.saturating_add(row.OutOctets);
         }
-        FreeMibTable(table.cast());
+        Some((rx, tx))
     }
 
-    Some((rx, tx))
+    fn refresh_and_sum(&mut self) -> Option<(u64, u64)> {
+        self.luids.clear();
+        self.ticks_since_refresh = 0;
+
+        let mut table: *mut MIB_IF_TABLE2 = null_mut();
+        // SAFETY: `&mut table` is a valid out-pointer for `GetIfTable2Ex`.
+        if unsafe { GetIfTable2Ex(MibIfTableNormal, &mut table) } != 0 || table.is_null() {
+            return None;
+        }
+
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        // SAFETY: `table` is non-null from `GetIfTable2Ex`, `NumEntries` bounds `Table`, and `FreeMibTable` frees it.
+        unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            for row in rows {
+                let flags = row.InterfaceAndOperStatusFlags._bitfield;
+                let is_hardware = (flags & 0x01) != 0;
+                let is_filter = (flags & 0x02) != 0;
+                if row.OperStatus == IfOperStatusUp
+                    && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                    && is_hardware
+                    && !is_filter
+                {
+                    self.luids.push(row.InterfaceLuid.Value);
+                    rx = rx.saturating_add(row.InOctets);
+                    tx = tx.saturating_add(row.OutOctets);
+                }
+            }
+            FreeMibTable(table.cast());
+        }
+        Some((rx, tx))
+    }
+}
+
+/// Sums InOctets + OutOctets strictly across operational physical hardware NICs
+/// (`HardwareInterface != 0 && FilterInterface == 0`), avoiding WSL vSwitch and WAN Miniport double-counting.
+pub fn query_physical_net_octets() -> Option<(u64, u64)> {
+    PhysicalNetPoller::default().sample()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,13 +169,18 @@ struct EnumState {
     class_buf: [u16; 64],
 }
 
-fn read_class_name(hwnd: HWND, buf: &mut [u16; 64]) -> String {
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    slice.len() == bytes.len() && slice.iter().zip(bytes.iter()).all(|(&w, &b)| w == b as u16)
+}
+
+fn read_class_name_len(hwnd: HWND, buf: &mut [u16; 64]) -> usize {
     // SAFETY: `hwnd` is a valid window handle from `EnumWindows` and `buf` has 64 `u16` elements.
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     if len > 0 {
-        wide_slice_to_string(&buf[..len as usize])
+        (len as usize).min(buf.len())
     } else {
-        String::new()
+        0
     }
 }
 
@@ -133,9 +190,10 @@ fn read_window_title(hwnd: HWND) -> Option<Box<str>> {
     if len <= 0 {
         return None;
     }
-    let mut buf = vec![0u16; (len as usize).min(128) + 1];
-    // SAFETY: `hwnd` is a valid window handle and `buf` has `buf.len()` `u16` elements.
-    let read = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let mut buf = [0u16; 129];
+    let want = ((len as usize).min(128) + 1) as i32;
+    // SAFETY: `hwnd` is a valid window handle and `want <= buf.len()`.
+    let read = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), want) };
     if read <= 0 {
         None
     } else {
@@ -146,16 +204,13 @@ fn read_window_title(hwnd: HWND) -> Option<Box<str>> {
 unsafe extern "system" fn find_core_window_pid(child: HWND, lparam: LPARAM) -> i32 {
     let mut class_buf = [0u16; 64];
     let len = GetClassNameW(child, class_buf.as_mut_ptr(), class_buf.len() as i32);
-    if len > 0 {
-        let name = wide_slice_to_string(&class_buf[..len as usize]);
-        if name == "Windows.UI.Core.CoreWindow" {
-            let mut child_pid = 0u32;
-            GetWindowThreadProcessId(child, &mut child_pid);
-            if child_pid != 0 {
-                let target = &mut *(lparam as *mut u32);
-                *target = child_pid;
-                return 0; // stop enumerating
-            }
+    if len > 0 && utf16_eq_ascii(&class_buf[..len as usize], "Windows.UI.Core.CoreWindow") {
+        let mut child_pid = 0u32;
+        GetWindowThreadProcessId(child, &mut child_pid);
+        if child_pid != 0 {
+            let target = &mut *(lparam as *mut u32);
+            *target = child_pid;
+            return 0; // stop enumerating
         }
     }
     1
@@ -167,10 +222,11 @@ unsafe extern "system" fn enum_top_window(hwnd: HWND, lparam: LPARAM) -> i32 {
     }
 
     let state = &mut *(lparam as *mut EnumState);
-    let class_name = read_class_name(hwnd, &mut state.class_buf);
+    let class_len = read_class_name_len(hwnd, &mut state.class_buf);
+    let class_slice = &state.class_buf[..class_len];
 
     // Skip DWM "Ghost" replacement windows so dwm.exe is never misblamed for another app's hang.
-    if class_name == "Ghost" {
+    if utf16_eq_ascii(class_slice, "Ghost") {
         return 1;
     }
 
@@ -197,7 +253,7 @@ unsafe extern "system" fn enum_top_window(hwnd: HWND, lparam: LPARAM) -> i32 {
 
     // For UWP ApplicationFrameWindow, attribute visibility, Hung UI, and WM_CLOSE target
     // to the hosted CoreWindow child PID instead of ApplicationFrameHost.exe.
-    if class_name == "ApplicationFrameWindow" {
+    if utf16_eq_ascii(class_slice, "ApplicationFrameWindow") {
         let mut core_pid = 0u32;
         EnumChildWindows(
             hwnd,

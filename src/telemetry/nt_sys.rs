@@ -304,33 +304,41 @@ fn query_cpu_times_ex() -> Option<SysCpuTimes> {
     // SAFETY: `GetActiveProcessorGroupCount` takes no pointers and returns the active group count.
     let groups = unsafe { GetActiveProcessorGroupCount() }.max(1);
     let mut totals = SysCpuTimes::default();
-    let mut buf: Vec<SystemProcessorPerformanceInfoEx> = Vec::with_capacity(64);
+    let mut stack_buf = [SystemProcessorPerformanceInfoEx::default(); 64];
+    let mut heap_buf: Vec<SystemProcessorPerformanceInfoEx> = Vec::new();
 
     for group in 0..groups {
+        let mut use_heap = false;
         let mut cap = 64usize;
         loop {
-            buf.resize(cap, SystemProcessorPerformanceInfoEx::default());
+            let slice: &mut [SystemProcessorPerformanceInfoEx] = if use_heap {
+                heap_buf.resize(cap, SystemProcessorPerformanceInfoEx::default());
+                &mut heap_buf[..]
+            } else {
+                &mut stack_buf[..]
+            };
             let mut ret_len = 0u32;
-            // SAFETY: `group` is a valid `u16` input and `buf` is a writable `SystemProcessorPerformanceInfoEx` slice.
+            // SAFETY: `group` is a valid `u16` input and `slice` is a writable `SystemProcessorPerformanceInfoEx` slice.
             let status = unsafe {
                 NtQuerySystemInformationEx(
                     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_EX_CLASS,
                     (&group as *const u16).cast(),
                     size_of::<u16>() as u32,
-                    buf.as_mut_ptr().cast(),
-                    (buf.len() * size_of::<SystemProcessorPerformanceInfoEx>()) as u32,
+                    slice.as_mut_ptr().cast(),
+                    std::mem::size_of_val(slice) as u32,
                     &mut ret_len,
                 )
             };
             if status == STATUS_INFO_LENGTH_MISMATCH && cap < 1024 {
                 cap *= 2;
+                use_heap = true;
                 continue;
             }
             if status < 0 {
                 return None;
             }
             let count = (ret_len as usize) / size_of::<SystemProcessorPerformanceInfoEx>();
-            for item in &buf[..count] {
+            for item in &slice[..count] {
                 totals.idle = totals.idle.saturating_add(item.idle_time.max(0) as u64);
                 totals.kernel = totals.kernel.saturating_add(item.kernel_time.max(0) as u64);
                 totals.user = totals.user.saturating_add(item.user_time.max(0) as u64);
@@ -352,7 +360,7 @@ fn query_cpu_times_ex() -> Option<SysCpuTimes> {
 }
 
 fn query_cpu_times_legacy() -> Option<SysCpuTimes> {
-    let mut buf = vec![SystemProcessorPerformanceInfo::default(); 64];
+    let mut buf = [SystemProcessorPerformanceInfo::default(); 64];
     let mut ret_len = 0u32;
     // SAFETY: `buf` is a writable slice of 64 `SystemProcessorPerformanceInfo` structs and `ret_len` is valid.
     let status = unsafe {
