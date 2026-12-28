@@ -220,24 +220,31 @@ fn compare_groups(a: &ProcessGroup, b: &ProcessGroup, col: SortColumn, desc: boo
 pub fn render_process_table(
     ui: &mut Ui,
     state: &mut AppState,
+    icon_cache: &mut crate::ui::process_icons::ProcessIconCache,
     search_focus_requested: &mut bool,
     search_has_focus: &mut bool,
     cmd_tx: &Sender<SamplerCmd>,
 ) {
     let mut needs_rebuild = false;
 
-    // Toolbar: View mode, Group mode, Filter chips, Search
+    // Toolbar: View mode, Group mode, Filter toggles, Search (flat underline toggles, no blue pills)
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(state.view_mode == ViewMode::Culprits, "Sluggish Culprits")
-            .clicked()
+        if crate::ui::theme::ui_toggle_small(
+            ui,
+            state.view_mode == ViewMode::Culprits,
+            "Sluggish Culprits",
+        )
+        .clicked()
         {
             state.view_mode = ViewMode::Culprits;
             needs_rebuild = true;
         }
-        if ui
-            .selectable_label(state.view_mode == ViewMode::AllProcesses, "All Processes")
-            .clicked()
+        if crate::ui::theme::ui_toggle_small(
+            ui,
+            state.view_mode == ViewMode::AllProcesses,
+            "All Processes",
+        )
+        .clicked()
         {
             state.view_mode = ViewMode::AllProcesses;
             needs_rebuild = true;
@@ -245,15 +252,17 @@ pub fn render_process_table(
 
         ui.separator();
 
-        if ui
-            .selectable_label(state.group_mode == GroupMode::AppTree, "App Tree")
-            .clicked()
+        if crate::ui::theme::ui_toggle_small(
+            ui,
+            state.group_mode == GroupMode::AppTree,
+            "App Tree",
+        )
+        .clicked()
         {
             state.group_mode = GroupMode::AppTree;
             needs_rebuild = true;
         }
-        if ui
-            .selectable_label(state.group_mode == GroupMode::Flat, "Flat List")
+        if crate::ui::theme::ui_toggle_small(ui, state.group_mode == GroupMode::Flat, "Flat List")
             .clicked()
         {
             state.group_mode = GroupMode::Flat;
@@ -271,7 +280,7 @@ pub fn render_process_table(
             (CulpritFilter::Gpu, "GPU"),
             (CulpritFilter::Eco, "Eco"),
         ] {
-            if ui.selectable_label(state.filter == f, label).clicked() {
+            if crate::ui::theme::ui_toggle_small(ui, state.filter == f, label).clicked() {
                 state.filter = f;
                 needs_rebuild = true;
             }
@@ -316,53 +325,72 @@ pub fn render_process_table(
     let mut sort_click: Option<SortColumn> = None;
 
     let text_height = 24.0;
-    TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::remainder().at_least(220.0)) // Process / App
-        .column(Column::initial(175.0).at_least(130.0)) // Score & Badges
-        .column(Column::initial(72.0).at_least(55.0)) // CPU
-        .column(Column::initial(72.0).at_least(55.0)) // GPU
-        .column(Column::initial(85.0).at_least(65.0)) // Private RAM
-        .column(Column::initial(85.0).at_least(65.0)) // Disk I/O
-        .column(Column::initial(110.0).at_least(95.0)) // Action
-        .header(24.0, |mut header| {
-            header.col(|ui| {
-                if sort_header(ui, "Process / App", SortColumn::Name, state) {
-                    sort_click = Some(SortColumn::Name);
-                }
-            });
-            header.col(|ui| {
-                if sort_header(ui, "Sluggish Score", SortColumn::Score, state) {
-                    sort_click = Some(SortColumn::Score);
-                }
-            });
-            header.col(|ui| {
-                if sort_header(ui, "CPU %", SortColumn::Cpu, state) {
-                    sort_click = Some(SortColumn::Cpu);
-                }
-            });
-            header.col(|ui| {
-                if sort_header(ui, "GPU %", SortColumn::Gpu, state) {
-                    sort_click = Some(SortColumn::Gpu);
-                }
-            });
-            header.col(|ui| {
-                if sort_header(ui, "Private RAM", SortColumn::Ram, state) {
-                    sort_click = Some(SortColumn::Ram);
-                }
-            });
-            header.col(|ui| {
-                if sort_header(ui, "Disk I/O", SortColumn::Disk, state) {
-                    sort_click = Some(SortColumn::Disk);
-                }
-            });
-            header.col(|ui| {
-                ui.strong("Action");
-            });
-        })
-        .body(|body| {
+    if row_count == 0 {
+        // Avoid drawing TableBuilder's vertical column dividers behind empty-state text.
+        ui.add_space(36.0);
+        ui.vertical_centered(|ui| {
+            let msg = if state.view_mode == ViewMode::Culprits
+                && state.filter == CulpritFilter::All
+                && state.search_query.trim().is_empty()
+            {
+                "No sluggish culprits detected right now — switch to \"All Processes\" to inspect all running tasks."
+            } else {
+                "No processes match the current filter or search query."
+            };
+            ui.label(RichText::new(msg).color(crate::ui::theme::TEXT_MUTED));
+        });
+    } else {
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(false)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::remainder().at_least(220.0)) // Process / App
+            .column(Column::initial(175.0).at_least(130.0)) // Score & Badges
+            .column(Column::initial(72.0).at_least(55.0)) // CPU
+            .column(Column::initial(72.0).at_least(55.0)) // GPU
+            .column(Column::initial(85.0).at_least(65.0)) // Private RAM
+            .column(Column::initial(85.0).at_least(65.0)) // Disk I/O
+            .column(Column::initial(110.0).at_least(95.0)) // Action
+            .header(26.0, |mut header| {
+                header.col(|ui| {
+                    if sort_header(ui, "PROCESS", SortColumn::Name, state) {
+                        sort_click = Some(SortColumn::Name);
+                    }
+                });
+                header.col(|ui| {
+                    if sort_header(ui, "SCORE", SortColumn::Score, state) {
+                        sort_click = Some(SortColumn::Score);
+                    }
+                });
+                header.col(|ui| {
+                    if sort_header(ui, "CPU", SortColumn::Cpu, state) {
+                        sort_click = Some(SortColumn::Cpu);
+                    }
+                });
+                header.col(|ui| {
+                    if sort_header(ui, "GPU", SortColumn::Gpu, state) {
+                        sort_click = Some(SortColumn::Gpu);
+                    }
+                });
+                header.col(|ui| {
+                    if sort_header(ui, "MEMORY", SortColumn::Ram, state) {
+                        sort_click = Some(SortColumn::Ram);
+                    }
+                });
+                header.col(|ui| {
+                    if sort_header(ui, "DISK", SortColumn::Disk, state) {
+                        sort_click = Some(SortColumn::Disk);
+                    }
+                });
+                header.col(|ui| {
+                    ui.label(
+                        RichText::new("ACTION")
+                            .size(10.5)
+                            .color(crate::ui::theme::TEXT_MUTED),
+                    );
+                });
+            })
+            .body(|body| {
             body.rows(text_height, row_count, |mut row| {
                 let row_id = state.display_order[row.index()];
                 match row_id {
@@ -375,6 +403,20 @@ pub fn render_process_table(
                             if draw_expand_arrow(ui, expanded) {
                                 toggle_group = Some(gid);
                             }
+                            let group_exe = g
+                                .root_key
+                                .and_then(|rk| state.processes.get(&rk))
+                                .or_else(|| {
+                                    g.children
+                                        .iter()
+                                        .find_map(|ck| state.processes.get(ck))
+                                })
+                                .and_then(|p| p.exe_path.as_deref());
+                            let group_sys = g
+                                .root_key
+                                .and_then(|rk| state.processes.get(&rk))
+                                .is_some_and(|p| p.policy == TerminationPolicy::Blocked);
+                            icon_cache.draw(ui, group_exe, group_sys, 16.0);
                             let label = format!("{} ({})", g.display_name, g.children.len());
                             if ui
                                 .add(
@@ -429,9 +471,20 @@ pub fn render_process_table(
                             });
 
                         row.col(|ui| {
-                            if is_indented {
-                                ui.add_space(18.0);
+                            if state.group_mode == GroupMode::AppTree {
+                                if is_indented {
+                                    ui.add_space(18.0);
+                                } else {
+                                    // Reserve the expand-arrow gutter so ungrouped rows align with grouped ones.
+                                    ui.add_space(16.0);
+                                }
                             }
+                            icon_cache.draw(
+                                ui,
+                                p.exe_path.as_deref(),
+                                p.policy == TerminationPolicy::Blocked,
+                                16.0,
+                            );
                             let mut text = if !p.alive {
                                 RichText::new(format!("{} (PID {}) [Exited]", p.name, p.key.pid))
                                     .color(Color32::from_rgb(120, 125, 135))
@@ -569,9 +622,11 @@ pub fn render_process_table(
                             } else {
                                 let kill_btn = if p.is_hung {
                                     egui::Button::new(
-                                        RichText::new("Force Kill").small().color(Color32::WHITE),
+                                        RichText::new("Force Kill")
+                                            .small()
+                                            .color(crate::ui::theme::STATUS_ERR),
                                     )
-                                    .fill(Color32::from_rgb(185, 28, 28))
+                                    .fill(crate::ui::theme::STATUS_ERR_BG)
                                 } else {
                                     egui::Button::new(RichText::new("End").small())
                                 };
@@ -598,19 +653,6 @@ pub fn render_process_table(
             });
         });
 
-    if row_count == 0 {
-        ui.add_space(18.0);
-        ui.vertical_centered(|ui| {
-            let msg = if state.view_mode == ViewMode::Culprits
-                && state.filter == CulpritFilter::All
-                && state.search_query.trim().is_empty()
-            {
-                "No sluggish culprits detected right now — switch to \"All Processes\" to inspect all running tasks."
-            } else {
-                "No processes match the current filter or search query."
-            };
-            ui.label(RichText::new(msg).color(Color32::from_rgb(145, 155, 170)));
-        });
     }
 
     if let Some(col) = sort_click {
@@ -655,15 +697,23 @@ pub fn render_process_table(
 fn sort_header(ui: &mut Ui, label: &str, col: SortColumn, state: &AppState) -> bool {
     let arrow = if state.sort_col == col {
         if state.sort_desc {
-            " v"
+            " ↓"
         } else {
-            " ^"
+            " ↑"
         }
     } else {
         ""
     };
-    ui.add(egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false))
-        .clicked()
+    let color = if state.sort_col == col {
+        crate::ui::theme::TEXT_PRIMARY
+    } else {
+        crate::ui::theme::TEXT_MUTED
+    };
+    ui.add(
+        egui::Button::new(RichText::new(format!("{label}{arrow}")).size(10.5).color(color))
+            .frame(false),
+    )
+    .clicked()
 }
 
 fn draw_expand_arrow(ui: &mut Ui, expanded: bool) -> bool {
@@ -679,40 +729,41 @@ fn draw_expand_arrow(ui: &mut Ui, expanded: bool) -> bool {
 
 fn render_score_badges(ui: &mut Ui, score: f32, flags: CulpritFlags, reasons: &[String]) {
     let score_color = if score >= 50.0 {
-        Color32::from_rgb(239, 68, 68)
+        crate::ui::theme::STATUS_ERR
     } else if score >= 20.0 {
-        Color32::from_rgb(245, 158, 11)
+        crate::ui::theme::STATUS_WARN
     } else {
-        Color32::from_rgb(148, 163, 184)
+        crate::ui::theme::TEXT_SECONDARY
     };
 
     let resp = ui
         .horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{score:2.0}"))
+                    .monospace()
                     .strong()
                     .color(score_color),
             );
             if flags.contains(CulpritFlags::HUNG_UI) {
-                pill(ui, "Hung", Color32::from_rgb(185, 28, 28));
+                pill(ui, "Hung", crate::ui::theme::STATUS_ERR);
             }
             if flags.contains(CulpritFlags::DISK_SPIKE) {
-                pill(ui, "Disk", Color32::from_rgb(180, 83, 9));
+                pill(ui, "Disk", crate::ui::theme::STATUS_WARN);
             }
             if flags.contains(CulpritFlags::RAM_PRESSURE) {
-                pill(ui, "RAM", Color32::from_rgb(126, 34, 206));
+                pill(ui, "RAM", crate::ui::theme::TEXT_SECONDARY);
             }
             if flags.contains(CulpritFlags::SUSTAINED_CPU) {
-                pill(ui, "CPU", Color32::from_rgb(29, 78, 216));
+                pill(ui, "CPU", crate::ui::theme::TEXT_SECONDARY);
             }
             if flags.contains(CulpritFlags::HIGH_GPU) {
-                pill(ui, "GPU", Color32::from_rgb(157, 23, 77));
+                pill(ui, "GPU", crate::ui::theme::TEXT_SECONDARY);
             }
             if flags.contains(CulpritFlags::PRIORITY_INVERSION) {
-                pill(ui, "Prio", Color32::from_rgb(190, 24, 93));
+                pill(ui, "Prio", crate::ui::theme::STATUS_WARN);
             }
             if flags.contains(CulpritFlags::ECO_MODE) {
-                pill(ui, "Eco", Color32::from_rgb(21, 128, 61));
+                pill(ui, "Eco", crate::ui::theme::TEXT_MUTED);
             }
         })
         .response;
@@ -722,12 +773,13 @@ fn render_score_badges(ui: &mut Ui, score: f32, flags: CulpritFlags, reasons: &[
     }
 }
 
-fn pill(ui: &mut Ui, text: &str, bg: Color32) {
+fn pill(ui: &mut Ui, text: &str, fg: Color32) {
     egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(egui::CornerRadius::same(4))
+        .fill(crate::ui::theme::BG_ELEVATED)
+        .stroke(egui::Stroke::new(1.0, crate::ui::theme::BORDER_HAIRLINE))
+        .corner_radius(egui::CornerRadius::ZERO)
         .inner_margin(egui::Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).color(Color32::WHITE));
+            ui.label(RichText::new(text).size(10.0).color(fg));
         });
 }

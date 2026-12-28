@@ -1,6 +1,7 @@
 pub mod cards;
 pub mod icons;
 pub mod modals;
+pub mod process_icons;
 pub mod storage;
 pub mod table;
 pub mod theme;
@@ -9,7 +10,7 @@ pub mod treemap;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -39,6 +40,7 @@ pub struct PerfMonApp {
     active_tab: AppTab,
     state: AppState,
     storage: storage::StorageTabController,
+    icon_cache: process_icons::ProcessIconCache,
     sampler: SamplerHandle,
     hwnd: isize,
     search_focus_requested: bool,
@@ -62,6 +64,7 @@ impl PerfMonApp {
             active_tab: AppTab::Performance,
             state: AppState::default(),
             storage: storage::StorageTabController::new(),
+            icon_cache: process_icons::ProcessIconCache::default(),
             sampler,
             hwnd,
             search_focus_requested: false,
@@ -287,53 +290,41 @@ impl eframe::App for PerfMonApp {
             }
         }
 
-        // Top App Tab Bar (Win11 Dark Graphite with active underline)
+        // Top App Tab Bar (Architectural Slate — sharp edges, single bottom rule)
         egui::Panel::top("app_tabs")
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_BASE)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (tab, label) in [
-                        (AppTab::Performance, "Performance Monitor"),
-                        (AppTab::Storage, "Storage Management"),
+                        (AppTab::Performance, "Performance"),
+                        (AppTab::Storage, "Storage"),
                     ] {
-                        let active = self.active_tab == tab;
-                        let text_color = if active {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_SECONDARY
-                        };
-                        let resp = ui.add(
-                            egui::Button::new(RichText::new(label).strong().color(text_color))
-                                .frame(false),
-                        );
-                        if active {
-                            let y = resp.rect.bottom() + 2.0;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(resp.rect.left() + 2.0, y),
-                                    egui::pos2(resp.rect.right() - 2.0, y),
-                                ],
-                                egui::Stroke::new(2.0, theme::ACCENT_BLUE),
-                            );
-                        }
-                        if resp.clicked() {
+                        if theme::ui_toggle(ui, self.active_tab == tab, label).clicked() {
                             self.active_tab = tab;
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                                 .small()
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::TEXT_MUTED),
                         );
                     });
                 });
+                let r = ui.min_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(r.left() - 14.0, r.bottom() + 7.0),
+                        egui::pos2(ui.max_rect().right() + 14.0, r.bottom() + 7.0),
+                    ],
+                    egui::Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                );
             });
 
         if self.active_tab == AppTab::Storage {
@@ -354,20 +345,31 @@ impl eframe::App for PerfMonApp {
         egui::Panel::top("pulse_bar")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(22, 25, 31))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(44, 49, 60)))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .fill(theme::BG_BASE)
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let (dot_color, label_prefix) = match self.state.pulse.severity {
-                        PulseSeverity::Healthy => (Color32::from_rgb(34, 197, 94), "HEALTHY"),
-                        PulseSeverity::Elevated => (Color32::from_rgb(245, 158, 11), "ELEVATED"),
-                        PulseSeverity::Sluggish => (Color32::from_rgb(239, 68, 68), "SLUGGISH"),
+                        PulseSeverity::Healthy => (theme::STATUS_OK, "HEALTHY"),
+                        PulseSeverity::Elevated => (theme::STATUS_WARN, "ELEVATED"),
+                        PulseSeverity::Sluggish => (theme::STATUS_ERR, "SLUGGISH"),
                     };
-                    ui.label(RichText::new("●").color(dot_color).size(14.0));
-                    ui.label(RichText::new(label_prefix).strong().color(dot_color));
-                    ui.label(RichText::new(&self.state.pulse.headline).strong());
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().rect_filled(dot_rect, 0.0, dot_color);
+                    ui.label(
+                        RichText::new(label_prefix)
+                            .size(11.0)
+                            .strong()
+                            .color(dot_color),
+                    );
+                    ui.label(
+                        RichText::new(&self.state.pulse.headline)
+                            .size(12.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
 
                     if let Some(jump) = self.state.pulse.jump_filter {
                         let jump_label = match jump {
@@ -387,7 +389,7 @@ impl eframe::App for PerfMonApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.state.is_elevated
                             && ui
-                                .button("Restart as Admin")
+                                .button("Admin")
                                 .on_hover_text("Relaunch elevated to manage all system services")
                                 .clicked()
                         {
@@ -402,12 +404,12 @@ impl eframe::App for PerfMonApp {
                         }
 
                         for (ms, lbl) in [(2000u64, "2s"), (1000u64, "1s")] {
-                            if ui
-                                .selectable_label(
-                                    !self.state.paused && self.state.interval_ms == ms,
-                                    lbl,
-                                )
-                                .clicked()
+                            if theme::ui_toggle_small(
+                                ui,
+                                !self.state.paused && self.state.interval_ms == ms,
+                                lbl,
+                            )
+                            .clicked()
                             {
                                 self.state.paused = false;
                                 self.state.interval_ms = ms;
@@ -416,7 +418,7 @@ impl eframe::App for PerfMonApp {
                             }
                         }
 
-                        if ui.selectable_label(self.state.paused, "Paused").clicked() {
+                        if theme::ui_toggle_small(ui, self.state.paused, "Pause").clicked() {
                             self.state.paused = !self.state.paused;
                             let _ = self
                                 .sampler
@@ -425,14 +427,14 @@ impl eframe::App for PerfMonApp {
                         }
 
                         let pin_lbl = if self.state.freeze.manual_pinned {
-                            "Unpin Rows (Space)"
+                            "Unpin"
                         } else if self.state.freeze.is_frozen(now) {
-                            "Frozen (Hover)"
+                            "Frozen"
                         } else {
-                            "Pin Rows (Space)"
+                            "Pin"
                         };
-                        if ui
-                            .selectable_label(self.state.freeze.is_frozen(now), pin_lbl)
+                        if theme::ui_toggle_small(ui, self.state.freeze.is_frozen(now), pin_lbl)
+                            .on_hover_text("Pin/freeze row order (Space)")
                             .clicked()
                         {
                             self.state.freeze.manual_pinned = !self.state.freeze.manual_pinned;
@@ -444,11 +446,11 @@ impl eframe::App for PerfMonApp {
                         if self.state.pending_new_count > 0 || self.state.exited_count > 0 {
                             ui.label(
                                 RichText::new(format!(
-                                    "(+{} new, {} exited)",
+                                    "+{} / -{}",
                                     self.state.pending_new_count, self.state.exited_count
                                 ))
                                 .small()
-                                .color(Color32::from_rgb(160, 170, 185)),
+                                .color(theme::TEXT_MUTED),
                             );
                         }
                     });
@@ -458,65 +460,55 @@ impl eframe::App for PerfMonApp {
         // Bottom Detail Drawer (if a process is selected)
         modals::render_detail_drawer(ui, &mut self.state, &self.sampler.cmd_tx);
 
-        // Main Body: Optional Toast + 4 Vital Cards + Process Table
+        // Main Body: Optional Toast + Vital Strip + Process Table
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(18, 20, 25))
-                    .inner_margin(egui::Margin::same(10)),
+                    .fill(theme::BG_BASE)
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
             )
             .show(ui, |ui| {
                 if let Some(toast) = self.state.toast.clone() {
-                    let (bg, border) = if toast.is_error {
-                        (
-                            Color32::from_rgb(69, 24, 28),
-                            Color32::from_rgb(220, 38, 38),
-                        )
+                    let stripe = if toast.is_error {
+                        theme::STATUS_ERR
                     } else if toast.is_warning {
-                        (
-                            Color32::from_rgb(66, 46, 18),
-                            Color32::from_rgb(217, 119, 6),
-                        )
+                        theme::STATUS_WARN
                     } else {
-                        (
-                            Color32::from_rgb(20, 56, 38),
-                            Color32::from_rgb(22, 163, 74),
-                        )
+                        theme::STATUS_OK
                     };
-                    egui::Frame::NONE
-                        .fill(bg)
-                        .stroke(egui::Stroke::new(1.0, border))
-                        .corner_radius(egui::CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&toast.message).color(Color32::WHITE));
-                                if toast.show_admin_btn
-                                    && ui.small_button("Restart as Admin").clicked()
-                                {
-                                    let _ = self
-                                        .sampler
-                                        .cmd_tx
-                                        .send(SamplerCmd::RestartAsAdmin(self.hwnd));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Dismiss").clicked() {
-                                            self.state.toast = None;
-                                        }
-                                    },
-                                );
-                            });
+                    let resp = theme::notice_frame(stripe).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&toast.message).color(theme::TEXT_PRIMARY));
+                            if toast.show_admin_btn
+                                && ui.small_button("Restart as Admin").clicked()
+                            {
+                                let _ = self
+                                    .sampler
+                                    .cmd_tx
+                                    .send(SamplerCmd::RestartAsAdmin(self.hwnd));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.state.toast = None;
+                                    }
+                                },
+                            );
                         });
+                    });
+                    theme::paint_left_stripe(ui, resp.response.rect, stripe);
                     ui.add_space(6.0);
                 }
 
+                self.icon_cache.begin_frame();
                 cards::render_vital_cards(ui, &self.state);
                 ui.add_space(8.0);
                 table::render_process_table(
                     ui,
                     &mut self.state,
+                    &mut self.icon_cache,
                     &mut self.search_focus_requested,
                     &mut self.search_has_focus,
                     &self.sampler.cmd_tx,
@@ -585,33 +577,48 @@ fn apply_win11_dwm_chrome(hwnd: isize) {
 
 fn configure_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert(
-            "segoe_ui".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            fam.insert(0, "segoe_ui".to_owned());
+
+    // Cross-platform system font fallback order (Windows, macOS, Linux).
+    let sans_candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "sys_sans".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "sys_sans".to_owned());
+            }
+            break;
         }
     }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts.font_data.insert(
-            "consolas".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            fam.insert(0, "consolas".to_owned());
+
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "sys_mono".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                fam.insert(0, "sys_mono".to_owned());
+            }
+            break;
         }
     }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeicons.ttf") {
-        fonts.font_data.insert(
-            "fluent_icons".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            fam.push("fluent_icons".to_owned());
-        }
-    }
+
     ctx.set_fonts(fonts);
     theme::apply_theme(ctx);
 }

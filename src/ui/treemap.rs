@@ -282,32 +282,23 @@ pub fn render_treemap(
         let fill = if dimmed {
             Color32::from_rgb(leaf.color.r() / 3, leaf.color.g() / 3, leaf.color.b() / 3)
         } else {
-            leaf.color
+            // Desaturate extension colors toward slate so the treemap stays calm & cohesive.
+            let luma = (leaf.color.r() as u16 * 3 + leaf.color.g() as u16 * 6 + leaf.color.b() as u16)
+                / 10;
+            let mix = |c: u8| -> u8 {
+                let s = ((c as u16 * 4 + luma * 6) / 10).min(110);
+                s as u8
+            };
+            Color32::from_rgb(mix(leaf.color.r()), mix(leaf.color.g()), mix(leaf.color.b()))
         };
 
-        painter.rect_filled(leaf.rect, 0.0, fill);
-
-        // Cushion bevel highlight (top/left) & shadow (bottom/right)
-        if leaf.rect.width() >= 4.0 && leaf.rect.height() >= 4.0 {
-            let hi = Color32::from_rgba_unmultiplied(255, 255, 255, if dimmed { 18 } else { 52 });
-            let lo = Color32::from_rgba_unmultiplied(0, 0, 0, 120);
-            painter.line_segment(
-                [leaf.rect.left_top(), leaf.rect.right_top()],
-                Stroke::new(1.0, hi),
-            );
-            painter.line_segment(
-                [leaf.rect.left_top(), leaf.rect.left_bottom()],
-                Stroke::new(1.0, hi),
-            );
-            painter.line_segment(
-                [leaf.rect.left_bottom(), leaf.rect.right_bottom()],
-                Stroke::new(1.0, lo),
-            );
-            painter.line_segment(
-                [leaf.rect.right_top(), leaf.rect.right_bottom()],
-                Stroke::new(1.0, lo),
-            );
-        }
+        // Flat architectural tiles separated by crisp dark gaps (no 3D cushion bevels).
+        let tile = if leaf.rect.width() >= 5.0 && leaf.rect.height() >= 5.0 {
+            leaf.rect.shrink(1.0)
+        } else {
+            leaf.rect
+        };
+        painter.rect_filled(tile, 0.0, fill);
 
         if let Some(pos) = hover_pos {
             if leaf.rect.contains(pos) {

@@ -24,7 +24,8 @@ pub fn render_detail_drawer(ui: &mut egui::Ui, state: &mut AppState, cmd_tx: &Se
             egui::Frame::NONE
                 .fill(crate::ui::theme::BG_SURFACE)
                 .stroke(egui::Stroke::new(1.0, crate::ui::theme::BORDER_HAIRLINE))
-                .inner_margin(egui::Margin::same(10)),
+                .corner_radius(egui::CornerRadius::ZERO)
+                .inner_margin(egui::Margin::same(12)),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -165,8 +166,8 @@ fn render_action_buttons(
                 .is_some_and(|(k, _, dl)| *k == p.key && Instant::now() >= *dl);
 
         let force_btn = if show_force_prominent {
-            egui::Button::new(RichText::new("Force Kill").color(Color32::WHITE))
-                .fill(Color32::from_rgb(185, 28, 28))
+            egui::Button::new(RichText::new("Force Kill").color(crate::ui::theme::STATUS_ERR))
+                .fill(crate::ui::theme::STATUS_ERR_BG)
         } else {
             egui::Button::new("Force Kill")
         };
@@ -279,9 +280,9 @@ pub fn render_confirm_modal(ctx: &Context, state: &mut AppState, cmd_tx: &Sender
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let confirm_btn = egui::Button::new(
-                        RichText::new(action_label).color(Color32::WHITE),
+                        RichText::new(action_label).color(crate::ui::theme::STATUS_ERR),
                     )
-                    .fill(Color32::from_rgb(185, 28, 28));
+                    .fill(crate::ui::theme::STATUS_ERR_BG);
                     if ui.add(confirm_btn).clicked() {
                         state.freeze.modal_or_select_until =
                             Some(Instant::now() + Duration::from_secs(2));
