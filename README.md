@@ -1,11 +1,10 @@
 # rust-task-storage
 
 [![CI](https://github.com/symonsCU/rust-task-storage/actions/workflows/ci.yml/badge.svg)](https://github.com/symonsCU/rust-task-storage/actions/workflows/ci.yml)
-[![Release](https://github.com/symonsCU/rust-task-storage/actions/workflows/release.yml/badge.svg)](https://github.com/symonsCU/rust-task-storage/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](https://github.com/symonsCU/rust-task-storage/releases)
 
-A native Windows disk space analyzer and process monitor built in Rust. Includes both a GPU-accelerated desktop GUI (`rust-task-storage.exe`) and a scriptable CLI (`rts-cli.exe`).
+Native Windows disk usage analyzer and process monitor built in Rust. Ships a desktop GUI (`rust-task-storage.exe`) and a scriptable CLI (`rts-cli.exe`).
 
 ![Performance Monitor Preview](docs/images/performance-preview.png)
 
@@ -14,32 +13,30 @@ A native Windows disk space analyzer and process monitor built in Rust. Includes
 ## Architecture
 
 ```
-+-------------------------------------------------------------------+
-|                        User Interfaces                            |
-|   rust-task-storage.exe (eframe/egui)      rts-cli.exe (clap)     |
-+-----------------------------------+-------------------------------+
-                                    |
-+-----------------------------------v-------------------------------+
-|                         Core Engine (src/)                        |
-|  - Scanner: jwalk parallel traversal + raw NTFS $MFT reader       |
-|  - Treemap: squarified layout + interactive zoom/drill-down       |
-|  - Deduplication: size-bucketed partial + full SHA-256 hashing    |
-|  - File Locks: Windows Restart Manager & handle inspection        |
-|  - Process Monitor: sysinfo CPU/RAM sampling + culprit attribution |
-+-------------------------------------------------------------------+
+rust-task-storage.exe (eframe/egui)      rts-cli.exe (zero-dep arg parser)
+                 |                                      |
+                 +-----------------+--------------------+
+                                   v
+Core Engine (src/)
+  Scanner: parallel Win32 FindFirstFileExW + optional raw NTFS $MFT reader
+  Tree: 48-byte flat arena StorageNode with contiguous name_arena
+  Treemap: squarified layout with zoom and drill-down
+  Duplicates: size bucketing, hardlink collapse, partial + full BLAKE3
+  File Locks: Windows Restart Manager query (64-file directory cap)
+  Telemetry: NtQuerySystemInformation, PDH, cached physical NIC LUIDs
 ```
 
-## Download & Install
+## Download and install
 
-Prebuilt 64-bit Windows binaries are published on the [GitHub Releases](https://github.com/symonsCU/rust-task-storage/releases) page.
+Prebuilt 64-bit Windows binaries are published on [GitHub Releases](https://github.com/symonsCU/rust-task-storage/releases).
 
-### Windows Installer (Recommended)
+### Windows installer
 
-Download `rust-task-storage-v<version>-x86_64-setup.exe` from the latest release and run it. The installer supports per-user or machine-wide installation, Start Menu and optional Desktop shortcuts, and an option to add `rts-cli.exe` to your user `PATH`.
+Download `rust-task-storage-v<version>-x86_64-setup.exe` and run it. The installer supports per-user or machine-wide installation, Start Menu and optional Desktop shortcuts, and adding `rts-cli.exe` to user `PATH`.
 
-### Portable Zip
+### Portable zip
 
-Download `rust-task-storage-v<version>-x86_64-pc-windows-msvc.zip`, extract it to any folder, and run `rust-task-storage.exe` or `rts-cli.exe` directly.
+Download `rust-task-storage-v<version>-x86_64-pc-windows-msvc.zip`, extract it, and run `rust-task-storage.exe` or `rts-cli.exe`.
 
 ### Scoop
 
@@ -50,68 +47,41 @@ scoop install rust-task-storage
 
 ### WinGet
 
-WinGet manifests are generated with each release via `packaging/winget/generate-manifests.ps1` and attached to release assets. You can install locally from the generated manifest directory with `winget install --manifest <dir>`.
+WinGet manifests are generated on each tagged release via `packaging/winget/generate-manifests.ps1` and attached to the release. Install locally from an extracted manifest directory with `winget install --manifest <dir>`.
 
-### Verify Downloads (SHA-256)
+### Verify downloads (SHA-256)
 
-Every release includes a `SHA256SUMS.txt` file. Verify your downloaded archive or installer in PowerShell before running:
+Every release includes `SHA256SUMS.txt`. Check the hash in PowerShell before running:
 
 ```powershell
-Get-FileHash .\rust-task-storage-v0.3.0-x86_64-setup.exe -Algorithm SHA256
+Get-FileHash .\rust-task-storage-v0.4.0-x86_64-setup.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the corresponding entry in `SHA256SUMS.txt`.
+## SmartScreen and elevation
 
-## SmartScreen & Admin Elevation
+- Release binaries are unsigned, so Windows Defender SmartScreen may show an "Unknown publisher" prompt on first launch. Verify hashes against `SHA256SUMS.txt` or build from source.
+- Both binaries run as a standard user (`asInvoker`). Standard scanning, treemaps, duplicate detection, and process monitoring do not require Administrator rights.
+- Raw NTFS `$MFT` scanning (`\\.\C:`) requires Administrator rights. Without elevation, scanning falls back to parallel `FindFirstFileExW` traversal.
 
-- **Windows SmartScreen:** Release binaries are currently unsigned. Windows Defender SmartScreen may display an "Unknown publisher" warning on first launch. You can verify the binary integrity using `SHA256SUMS.txt` or build directly from source.
-- **Privilege Level (`asInvoker`):** Both `rust-task-storage.exe` and `rts-cli.exe` run as a standard user (`asInvoker`) by default. Administrator privileges are **not** required for standard filesystem scanning, treemaps, duplicate detection, or process monitoring.
-- **Optional Elevation for Raw `$MFT`:** Reading the raw NTFS Master File Table (`\\.\C:` / `$MFT`) for maximum scan speed requires Administrator privileges. If you want raw `$MFT` scanning, launch the application or terminal as Administrator; otherwise, it automatically falls back to standard parallel directory traversal.
-
-## Features
-
-- **Fast Disk Scanning:** Parallel directory traversal (`jwalk`) with optional raw NTFS `$MFT` reading for local NTFS volumes.
-- **Interactive Treemap:** Squarified treemap with hover tooltips, click-to-zoom, breadcrumb navigation, and extension breakdown.
-- **Duplicate File Finder:** Multi-stage deduplication (file size grouping, partial-hash pre-filter, full SHA-256 verification).
-- **File Lock Inspector:** Identify which processes hold locks on a file or directory using the Windows Restart Manager API.
-- **Process & Culprit Monitor:** Live CPU and memory usage tracking with culprit attribution for high-resource processes.
-
-## `rts-cli` Usage
-
-`rts-cli.exe` exposes the core analysis engines for terminal and automation workflows:
+## `rts-cli` usage
 
 ```powershell
-# Print version
 rts-cli --version
-
-# Scan a directory or drive
 rts-cli scan C:\Users\you\Downloads
-
-# Find duplicate files
 rts-cli dups C:\Users\you\Documents
-
-# Check which processes have locks on a path
 rts-cli locks C:\path\to\locked\file.txt
-
-# Show top CPU/RAM culprit processes
 rts-cli culprits
 ```
 
-Run `rts-cli --help` or `rts-cli <subcommand> --help` for full flags and JSON output options.
+Run `rts-cli --help` for flags and `--json` output options.
 
-## Build & Test
+## Build and test
 
-### Prerequisites
-
-- Windows 10/11 (x64)
-- Rust toolchain (stable MSVC, e.g. `1.85+`)
-
-### Commands
+Requires Windows 10/11 (x64) and a stable MSVC Rust toolchain.
 
 ```powershell
-# Run all unit and integration tests
-cargo test
-
-# Build release binaries (target\release\rust-task-storage.exe & rts-cli.exe)
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
 cargo build --release --locked
 ```

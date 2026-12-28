@@ -154,12 +154,22 @@ pub fn find_duplicates(
                 let is_crit = match tree.nodes[nid].parent_id() {
                     Some(pid) => {
                         let cached = *dir_crit_cache.entry(pid).or_insert_with(|| {
-                            let parent_name = tree.node_name(pid);
                             let p_path = tree.full_path(pid);
                             let p_str = p_path.to_string_lossy();
-                            let trimmed = p_str.trim_end_matches(['\\', '/']);
-                            let is_drive_root = trimmed.len() == 2 && trimmed.as_bytes()[1] == b':';
-                            if is_drive_root || parent_name.eq_ignore_ascii_case("users") {
+                            let trimmed = p_str.trim().trim_end_matches(['\\', '/']);
+                            let dos = trimmed
+                                .strip_prefix(r"\\?\")
+                                .or_else(|| trimmed.strip_prefix(r"\\.\"))
+                                .unwrap_or(trimmed);
+                            let is_drive_root = dos.len() == 2
+                                && dos.as_bytes()[0].is_ascii_alphabetic()
+                                && dos.as_bytes()[1] == b':';
+                            let last_seg = dos
+                                .rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or("")
+                                .trim_end_matches(['.', ' ']);
+                            if is_drive_root || last_seg.eq_ignore_ascii_case("users") {
                                 None
                             } else {
                                 Some(scanner::is_critical_windows_path(&p_path))
