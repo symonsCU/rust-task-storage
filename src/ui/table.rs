@@ -165,16 +165,24 @@ fn group_matches_filters(g: &ProcessGroup, state: &AppState, query: &str) -> boo
     true
 }
 
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    for (ab, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 fn compare_processes(a: &ProcessEntry, b: &ProcessEntry, col: SortColumn, desc: bool) -> Ordering {
     let ord = match col {
         SortColumn::Score => a
             .sluggish_score
             .total_cmp(&b.sluggish_score)
             .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct)),
-        SortColumn::Name => a
-            .name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase()),
+        SortColumn::Name => cmp_ascii_ci(&a.name, &b.name),
         SortColumn::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
         SortColumn::Ram => a.private_ws_bytes.cmp(&b.private_ws_bytes),
         SortColumn::Disk => a
@@ -196,10 +204,7 @@ fn compare_groups(a: &ProcessGroup, b: &ProcessGroup, col: SortColumn, desc: boo
             .max_score
             .total_cmp(&b.max_score)
             .then_with(|| a.total_cpu_pct.total_cmp(&b.total_cpu_pct)),
-        SortColumn::Name => a
-            .display_name
-            .to_ascii_lowercase()
-            .cmp(&b.display_name.to_ascii_lowercase()),
+        SortColumn::Name => cmp_ascii_ci(&a.display_name, &b.display_name),
         SortColumn::Cpu => a.total_cpu_pct.total_cmp(&b.total_cpu_pct),
         SortColumn::Ram => a.total_private_ws.cmp(&b.total_private_ws),
         SortColumn::Disk => a.total_io_bps.cmp(&b.total_io_bps),

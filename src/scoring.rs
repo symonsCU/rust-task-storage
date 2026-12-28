@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::model::{
     CulpritFilter, CulpritFlags, ProcessEntry, ProcessGroup, ProcessKey, PulseDiagnosis,
@@ -319,26 +319,29 @@ pub fn build_process_groups(processes: &[ProcessEntry]) -> Vec<ProcessGroup> {
 
     // Find valid root ancestor for each process without crossing split boundaries.
     let mut root_of: Vec<usize> = Vec::with_capacity(processes.len());
-    for (idx, p) in processes.iter().enumerate() {
+    let mut seen_gen: Vec<u32> = vec![0; processes.len()];
+    let mut gen: u32 = 0;
+    for idx in 0..processes.len() {
+        gen = gen.wrapping_add(1).max(1);
         let mut cur = idx;
-        let mut seen = HashSet::new();
-        seen.insert(cur);
+        seen_gen[cur] = gen;
         while let Some(&parent_idx) = by_pid.get(&processes[cur].ppid) {
-            if !seen.insert(parent_idx) {
+            if seen_gen[parent_idx] == gen {
                 break;
             }
+            seen_gen[parent_idx] = gen;
             let parent = &processes[parent_idx];
             if parent.key.create_time_100ns > processes[cur].key.create_time_100ns {
                 break;
             }
-            let parent_lower = parent.name.to_ascii_lowercase();
-            if SPLIT_BOUNDARIES.contains(&parent_lower.as_str()) {
+            if SPLIT_BOUNDARIES
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&parent.name))
+            {
                 break;
             }
             cur = parent_idx;
         }
-        // Only treat `cur` as parent group if it isn't a split boundary itself or is the process itself.
-        let _ = p;
         root_of.push(cur);
     }
 

@@ -399,8 +399,21 @@ pub fn try_scan_ntfs_mft(
     }
 
     let max_records = (mft_valid_len / rec_size as u64) as usize;
-    let mut mft_entries: Vec<(u64, ParsedMftRecord)> =
-        Vec::with_capacity(max_records.min(1_000_000));
+    let est_entries = max_records.min(1_000_000);
+    let mut tree = StorageTree {
+        root_path: root_slash.clone(),
+        nodes: Vec::with_capacity(est_entries + 1),
+        name_arena: String::with_capacity(est_entries.saturating_mul(16) + root_slash.len()),
+        ext_stats: Vec::new(),
+        top_files: Vec::new(),
+        scan_duration: Duration::ZERO,
+        scan_source: ScanSource::NtfsMft,
+    };
+    tree.push_node(None, &root_slash, true, 0, 0);
+    let mut ref_to_node: HashMap<u64, u32> = HashMap::with_capacity(est_entries);
+    ref_to_node.insert(ROOT_MFT_REF, 0);
+    let mut pending_parents: Vec<(u32, u64)> = Vec::with_capacity(est_entries);
+
     let mut files_scanned = 0u64;
     let mut folders_scanned = 0u64;
     let mut bytes_scanned = 0u64;
@@ -447,7 +460,19 @@ pub fn try_scan_ntfs_mft(
                                 files_scanned += 1;
                                 bytes_scanned = bytes_scanned.saturating_add(rec.size);
                             }
-                            mft_entries.push((rec.record_index, rec));
+                            if rec.record_index == ROOT_MFT_REF {
+                                tree.nodes[0].modified_unix_secs = rec.modified_unix_secs;
+                            } else {
+                                let nid = tree.push_node(
+                                    None,
+                                    &rec.name,
+                                    rec.is_dir,
+                                    if rec.is_dir { 0 } else { rec.size },
+                                    rec.modified_unix_secs,
+                                ) as u32;
+                                ref_to_node.insert(rec.record_index, nid);
+                                pending_parents.push((nid, rec.parent_index));
+                            }
                         }
                     }
                 }
@@ -475,49 +500,14 @@ pub fn try_scan_ntfs_mft(
         return Err("Cancelled".into());
     }
 
-    // Build StorageTree from MFT entries (record 5 is root)
-    let mut ref_to_node: HashMap<u64, usize> = HashMap::with_capacity(mft_entries.len());
-    let mut tree = StorageTree {
-        root_path: root_slash.clone(),
-        nodes: Vec::with_capacity(mft_entries.len() + 1),
-        name_arena: String::with_capacity(mft_entries.len().saturating_mul(16) + root_slash.len()),
-        ext_stats: Vec::new(),
-        top_files: Vec::new(),
-        scan_duration: Duration::ZERO,
-        scan_source: ScanSource::NtfsMft,
-    };
-    tree.push_node(None, &root_slash, true, 0, 0);
-    ref_to_node.insert(ROOT_MFT_REF, 0);
-
-    for (mft_ref, rec) in &mft_entries {
-        if *mft_ref == ROOT_MFT_REF {
-            tree.nodes[0].modified_unix_secs = rec.modified_unix_secs;
-            continue;
-        }
-        let nid = tree.push_node(
-            None,
-            &rec.name,
-            rec.is_dir,
-            if rec.is_dir { 0 } else { rec.size },
-            rec.modified_unix_secs,
-        );
-        ref_to_node.insert(*mft_ref, nid);
-    }
-
-    for (mft_ref, rec) in &mft_entries {
-        if *mft_ref == ROOT_MFT_REF {
-            continue;
-        }
-        let Some(&nid) = ref_to_node.get(mft_ref) else {
-            continue;
-        };
-        if let Some(&pid) = ref_to_node.get(&rec.parent_index) {
-            if pid != nid && tree.nodes[pid].is_dir() {
-                tree.link_child(pid, nid);
+    for (nid, parent_ref) in pending_parents {
+        if let Some(&pid) = ref_to_node.get(&parent_ref) {
+            if pid != nid && tree.nodes[pid as usize].is_dir() {
+                tree.link_child(pid as usize, nid as usize);
                 continue;
             }
         }
-        tree.nodes[nid].set_removed();
+        tree.nodes[nid as usize].set_removed();
     }
 
     tree.finalize();
