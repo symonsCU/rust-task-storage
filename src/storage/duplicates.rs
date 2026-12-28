@@ -130,10 +130,14 @@ pub fn find_duplicates(
         size_buckets.entry(node.size).or_default().push(id as u32);
     }
 
-    // Stage 1+2: Resolve paths only for size collisions, collapse hardlinks, and fingerprint in one open.
+    // Stage 1+2: Resolve paths only for size collisions (memoizing parent dir criticality),
+    // then run file identity + partial/full <=8KB fingerprinting in parallel across workers.
     type DupDigestMap = HashMap<(u64, [u8; 32]), Vec<DupFile>>;
     let mut direct_results: DupDigestMap = HashMap::new();
     let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<DupCandidate>> = HashMap::new();
+    let mut probe_list: Vec<DupCandidate> = Vec::new();
+    // Memoizes directory criticality (None = parent is a drive root or "Users", check child directly).
+    let mut dir_crit_cache: HashMap<usize, Option<bool>> = HashMap::new();
 
     for (expected_size, ids) in size_buckets {
         if cancel.load(Ordering::Relaxed) {
@@ -142,47 +146,115 @@ pub fn find_duplicates(
         if ids.len() < 2 {
             continue;
         }
-        let mut candidates = Vec::with_capacity(ids.len());
+        let before = probe_list.len();
         for id in ids {
             let nid = id as usize;
             let path = tree.full_path(nid);
-            if !opts.include_system && scanner::is_critical_windows_path(&path) {
-                continue;
+            if !opts.include_system {
+                let is_crit = match tree.nodes[nid].parent_id() {
+                    Some(pid) => {
+                        let cached = *dir_crit_cache.entry(pid).or_insert_with(|| {
+                            let parent_name = tree.node_name(pid);
+                            let p_path = tree.full_path(pid);
+                            let p_str = p_path.to_string_lossy();
+                            let trimmed = p_str.trim_end_matches(['\\', '/']);
+                            let is_drive_root = trimmed.len() == 2 && trimmed.as_bytes()[1] == b':';
+                            if is_drive_root || parent_name.eq_ignore_ascii_case("users") {
+                                None
+                            } else {
+                                Some(scanner::is_critical_windows_path(&p_path))
+                            }
+                        });
+                        match cached {
+                            Some(b) => b,
+                            None => scanner::is_critical_windows_path(&path),
+                        }
+                    }
+                    None => scanner::is_critical_windows_path(&path),
+                };
+                if is_crit {
+                    continue;
+                }
             }
-            candidates.push((nid, path, tree.nodes[nid].modified_unix_secs));
+            probe_list.push(DupCandidate {
+                node_id: nid,
+                path,
+                size: expected_size,
+                modified_unix_secs: tree.nodes[nid].modified_unix_secs,
+            });
         }
-        if candidates.len() < 2 {
-            continue;
+        if probe_list.len() - before < 2 {
+            probe_list.truncate(before);
+        }
+    }
+
+    if !probe_list.is_empty() {
+        let total_probes = probe_list.len();
+        let next_idx = AtomicUsize::new(0);
+        let probe_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(total_probes);
+        let probe_results: Vec<Vec<(usize, IdentityFingerprint)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(probe_workers);
+            for _ in 0..probe_workers {
+                let list = &probe_list;
+                let next = &next_idx;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(cand) = list.get(idx) else {
+                            break;
+                        };
+                        if let Some(fp) = identity_and_fingerprint(&cand.path, cand.size) {
+                            local.push((idx, fp));
+                        }
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
         }
 
-        let mut seen_ids = HashSet::with_capacity(candidates.len());
-        for (nid, path, modified_unix_secs) in candidates {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-            match identity_and_fingerprint(&path, expected_size) {
-                Some(IdentityFingerprint::Full { fid, digest }) if seen_ids.insert(fid) => {
-                    direct_results
-                        .entry((expected_size, digest))
-                        .or_default()
-                        .push(DupFile {
-                            node_id: nid,
-                            path,
-                            modified_unix_secs,
-                        });
+        let mut merged: Vec<(usize, IdentityFingerprint)> =
+            Vec::with_capacity(probe_results.iter().map(Vec::len).sum());
+        for chunk in probe_results {
+            merged.extend(chunk);
+        }
+        merged.sort_unstable_by_key(|&(idx, _)| probe_list[idx].node_id);
+
+        let mut seen_by_size: HashMap<u64, HashSet<(u32, u32, u32)>> = HashMap::new();
+        for (idx, fp) in merged {
+            let cand = &probe_list[idx];
+            match fp {
+                IdentityFingerprint::Full { fid, digest } => {
+                    if seen_by_size.entry(cand.size).or_default().insert(fid) {
+                        direct_results
+                            .entry((cand.size, digest))
+                            .or_default()
+                            .push(DupFile {
+                                node_id: cand.node_id,
+                                path: cand.path.clone(),
+                                modified_unix_secs: cand.modified_unix_secs,
+                            });
+                    }
                 }
-                Some(IdentityFingerprint::Partial { fid, fingerprint }) if seen_ids.insert(fid) => {
-                    partial_buckets
-                        .entry((expected_size, fingerprint))
-                        .or_default()
-                        .push(DupCandidate {
-                            node_id: nid,
-                            path,
-                            size: expected_size,
-                            modified_unix_secs,
-                        });
+                IdentityFingerprint::Partial { fid, fingerprint } => {
+                    if seen_by_size.entry(cand.size).or_default().insert(fid) {
+                        partial_buckets
+                            .entry((cand.size, fingerprint))
+                            .or_default()
+                            .push(cand.clone());
+                    }
                 }
-                _ => {}
             }
         }
     }
