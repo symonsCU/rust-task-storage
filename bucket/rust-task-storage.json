@@ -1,12 +1,12 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "High-performance Windows disk space analyzer and process monitor.",
   "homepage": "https://github.com/symonsCU/rust-task-storage",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v0.3.0/rust-task-storage-v0.3.0-x86_64-pc-windows-msvc.zip",
-      "hash": "53b2757dc91a5c3b28a685fe8f1023990b09c826a46a28cc6ce0fe59a34f6409"
+      "url": "https://github.com/symonsCU/rust-task-storage/releases/download/v0.4.0/rust-task-storage-v0.4.0-x86_64-pc-windows-msvc.zip",
+      "hash": "0c8d16da871a2d70ff429c03781b39eb40e354dc32e83f3be8ba70e9338229fa"
     }
   },
   "bin": [
