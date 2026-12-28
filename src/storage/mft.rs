@@ -158,10 +158,33 @@ pub fn decode_data_runs(bytes: &[u8]) -> Result<Vec<(u64, i64)>, String> {
     Ok(runs)
 }
 
-pub fn parse_mft_record(
-    record: &[u8],
+struct RawMftRecord<'a> {
     record_index: u64,
-) -> Result<Option<ParsedMftRecord>, String> {
+    parent_index: u64,
+    name_utf16_le: &'a [u8],
+    is_dir: bool,
+    is_reparse: bool,
+    size: u64,
+    modified_unix_secs: i64,
+    data_runs: Vec<(u64, i64)>,
+    has_attribute_list: bool,
+}
+
+fn decode_utf16_le_into(bytes: &[u8], out: &mut String) {
+    let iter = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]));
+    for ch in std::char::decode_utf16(iter) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+fn parse_mft_record_raw<'a>(
+    record: &'a [u8],
+    record_index: u64,
+) -> Result<Option<RawMftRecord<'a>>, String> {
     if record.len() < 48 {
         return Err("Record shorter than MFT header".into());
     }
@@ -183,7 +206,7 @@ pub fn parse_mft_record(
 
     let mut pos = first_attr;
     let mut modified_unix_secs: i64 = 0;
-    let mut best_name: Option<(u8, u64, String)> = None; // (priority, parent_idx, name)
+    let mut best_name: Option<(u8, u64, &'a [u8])> = None; // (priority, parent_idx, utf16_le_bytes)
     let mut is_reparse = false;
     let mut size = 0u64;
     let mut data_runs = Vec::new();
@@ -234,15 +257,9 @@ pub fn parse_mft_record(
                         }
                         let ch_len = body[64] as usize;
                         let ns = body[65];
-                        if 66 + ch_len * 2 <= body.len() {
-                            let mut utf16 = Vec::with_capacity(ch_len);
-                            for i in 0..ch_len {
-                                if let Some(u) = read_u16_le(body, 66 + i * 2) {
-                                    utf16.push(u);
-                                }
-                            }
-                            let name = String::from_utf16_lossy(&utf16);
-                            // Prefer POSIX(0) / Win32(1) / Win32AndDos(3) over DOS-only(2)
+                        let byte_len = ch_len * 2;
+                        if 66 + byte_len <= body.len() {
+                            // Prefer Win32(1) / Win32AndDos(3) / POSIX(0) over DOS-only(2)
                             let prio = match ns {
                                 1 => 3,
                                 3 => 2,
@@ -254,7 +271,7 @@ pub fn parse_mft_record(
                                 Some((cur_prio, _, _)) => prio > *cur_prio,
                             };
                             if replace {
-                                best_name = Some((prio, parent_idx, name));
+                                best_name = Some((prio, parent_idx, &body[66..66 + byte_len]));
                             }
                         }
                     }
@@ -284,20 +301,42 @@ pub fn parse_mft_record(
         pos += attr_len;
     }
 
-    let Some((_, parent_index, name)) = best_name else {
+    let Some((_, parent_index, name_utf16_le)) = best_name else {
         return Ok(None);
     };
 
-    Ok(Some(ParsedMftRecord {
+    Ok(Some(RawMftRecord {
         record_index,
         parent_index,
-        name,
+        name_utf16_le,
         is_dir,
         is_reparse,
         size,
         modified_unix_secs,
         data_runs,
         has_attribute_list,
+    }))
+}
+
+pub fn parse_mft_record(
+    record: &[u8],
+    record_index: u64,
+) -> Result<Option<ParsedMftRecord>, String> {
+    let Some(raw) = parse_mft_record_raw(record, record_index)? else {
+        return Ok(None);
+    };
+    let mut name = String::with_capacity(raw.name_utf16_le.len() / 2);
+    decode_utf16_le_into(raw.name_utf16_le, &mut name);
+    Ok(Some(ParsedMftRecord {
+        record_index: raw.record_index,
+        parent_index: raw.parent_index,
+        name,
+        is_dir: raw.is_dir,
+        is_reparse: raw.is_reparse,
+        size: raw.size,
+        modified_unix_secs: raw.modified_unix_secs,
+        data_runs: raw.data_runs,
+        has_attribute_list: raw.has_attribute_list,
     }))
 }
 
@@ -449,7 +488,7 @@ pub fn try_scan_ntfs_mft(
                 if rec_slice.get(0..4) == Some(&MFT_RECORD_MAGIC)
                     && apply_usa_fixup(rec_slice, sector_size).is_ok()
                 {
-                    if let Ok(Some(rec)) = parse_mft_record(rec_slice, cur_record_idx) {
+                    if let Ok(Some(rec)) = parse_mft_record_raw(rec_slice, cur_record_idx) {
                         let keep = (rec.record_index == ROOT_MFT_REF
                             || rec.record_index >= FIRST_USER_MFT_REF)
                             && !rec.is_reparse;
@@ -463,13 +502,20 @@ pub fn try_scan_ntfs_mft(
                             if rec.record_index == ROOT_MFT_REF {
                                 tree.nodes[0].modified_unix_secs = rec.modified_unix_secs;
                             } else {
-                                let nid = tree.push_node(
-                                    None,
-                                    &rec.name,
+                                let name_off = tree.name_arena.len() as u32;
+                                decode_utf16_le_into(rec.name_utf16_le, &mut tree.name_arena);
+                                let name_len = (tree.name_arena.len() as u32 - name_off)
+                                    .min(u16::MAX as u32)
+                                    as u16;
+                                let nid = tree.nodes.len() as u32;
+                                tree.nodes.push(super::model::StorageNode::new(
+                                    super::model::NONE_NODE,
+                                    name_off,
+                                    name_len,
                                     rec.is_dir,
                                     if rec.is_dir { 0 } else { rec.size },
                                     rec.modified_unix_secs,
-                                ) as u32;
+                                ));
                                 ref_to_node.insert(rec.record_index, nid);
                                 pending_parents.push((nid, rec.parent_index));
                             }
