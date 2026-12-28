@@ -355,15 +355,14 @@ impl StorageTree {
     }
 
     pub fn rebuild_ext_and_top_files(&mut self) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        const TOP_FILES_CAP: usize = 5_000;
         let total_size = self.nodes.first().map(|n| n.size).unwrap_or(0).max(1);
-        let est_files = self
-            .nodes
-            .first()
-            .map(|n| n.files as usize)
-            .unwrap_or(0)
-            .min(self.nodes.len());
         let mut ext_map: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut files: Vec<usize> = Vec::with_capacity(est_files);
+        let mut heap: BinaryHeap<Reverse<(u64, Reverse<u32>)>> =
+            BinaryHeap::with_capacity(TOP_FILES_CAP + 1);
         let mut ext_buf = String::with_capacity(16);
 
         for id in 0..self.nodes.len() {
@@ -388,7 +387,16 @@ impl StorageTree {
             } else {
                 ext_map.insert(raw_ext.to_owned(), (node.size, 1));
             }
-            files.push(id);
+
+            let entry = Reverse((node.size, Reverse(id as u32)));
+            if heap.len() < TOP_FILES_CAP {
+                heap.push(entry);
+            } else if let Some(&min_entry) = heap.peek() {
+                if entry < min_entry {
+                    heap.pop();
+                    heap.push(entry);
+                }
+            }
         }
 
         let mut stats: Vec<ExtStat> = ext_map
@@ -407,16 +415,10 @@ impl StorageTree {
             .collect();
         stats.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.ext.cmp(&b.ext)));
 
-        const TOP_FILES_CAP: usize = 5_000;
-        if files.len() > TOP_FILES_CAP {
-            files.select_nth_unstable_by(TOP_FILES_CAP - 1, |&a, &b| {
-                self.nodes[b]
-                    .size
-                    .cmp(&self.nodes[a].size)
-                    .then_with(|| a.cmp(&b))
-            });
-            files.truncate(TOP_FILES_CAP);
-        }
+        let mut files: Vec<usize> = heap
+            .into_iter()
+            .map(|Reverse((_, Reverse(id)))| id as usize)
+            .collect();
         files.sort_unstable_by(|&a, &b| {
             self.nodes[b]
                 .size

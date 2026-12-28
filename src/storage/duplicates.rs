@@ -18,7 +18,7 @@ use super::model::{
 use super::scanner;
 
 const PARTIAL_WINDOW: usize = 4096;
-const FULL_HASH_BUF: usize = 64 * 1024;
+const FULL_HASH_BUF: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct DupCandidate {
@@ -28,59 +28,79 @@ struct DupCandidate {
     modified_unix_secs: i64,
 }
 
-fn file_identity_and_live_size(path: &Path) -> Option<((u32, u32, u32), u64)> {
-    let file = std::fs::File::open(path).ok()?;
-    let live_len = file.metadata().ok()?.len();
+enum IdentityFingerprint {
+    Full {
+        fid: (u32, u32, u32),
+        digest: [u8; 32],
+    },
+    Partial {
+        fid: (u32, u32, u32),
+        fingerprint: [u8; 32],
+    },
+}
+
+fn identity_and_fingerprint(path: &Path, expected_size: u64) -> Option<IdentityFingerprint> {
+    let mut file = std::fs::File::open(path).ok()?;
     // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C struct where all-zeroes is a valid initial state.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is an open `File` handle and `&mut info` is valid for writing.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    if ok == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
         return None;
     }
-    Some((
-        (
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
-        ),
-        live_len,
-    ))
-}
+    let live_len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if live_len != expected_size {
+        return None;
+    }
+    let fid = (
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    );
 
-fn partial_fingerprint(path: &Path, size: u64) -> Result<[u8; 32], std::io::Error> {
-    let mut file = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&size.to_le_bytes());
-
     let mut buf = [0u8; PARTIAL_WINDOW];
-    let head_read = file.read(&mut buf)?;
-    hasher.update(&buf[..head_read]);
-
-    if size > PARTIAL_WINDOW as u64 {
-        let tail_off = size.saturating_sub(PARTIAL_WINDOW as u64);
-        file.seek(SeekFrom::Start(tail_off))?;
-        let tail_read = file.read(&mut buf)?;
-        hasher.update(&buf[..tail_read]);
+    if expected_size <= (PARTIAL_WINDOW as u64) * 2 {
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        return Some(IdentityFingerprint::Full {
+            fid,
+            digest: *hasher.finalize().as_bytes(),
+        });
     }
 
-    Ok(*hasher.finalize().as_bytes())
+    hasher.update(&expected_size.to_le_bytes());
+    let head_read = file.read(&mut buf).ok()?;
+    hasher.update(&buf[..head_read]);
+    let tail_off = expected_size.saturating_sub(PARTIAL_WINDOW as u64);
+    file.seek(SeekFrom::Start(tail_off)).ok()?;
+    let tail_read = file.read(&mut buf).ok()?;
+    hasher.update(&buf[..tail_read]);
+
+    Some(IdentityFingerprint::Partial {
+        fid,
+        fingerprint: *hasher.finalize().as_bytes(),
+    })
 }
 
 fn full_blake3_hash(
     path: &Path,
+    buf: &mut [u8],
     cancel: &AtomicBool,
     bytes_hashed: &AtomicU64,
 ) -> Result<[u8; 32], String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; FULL_HASH_BUF];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         let n = file
-            .read(&mut buf)
+            .read(buf)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if n == 0 {
             break;
@@ -101,61 +121,69 @@ pub fn find_duplicates(
         return Err("Cancelled".into());
     }
 
-    // Stage 0: Bucket by exact scanned byte size.
-    let mut size_buckets: HashMap<u64, Vec<DupCandidate>> = HashMap::new();
+    // Stage 0: Bucket node IDs by exact scanned byte size without resolving paths.
+    let mut size_buckets: HashMap<u64, Vec<u32>> = HashMap::new();
     for (id, node) in tree.nodes.iter().enumerate() {
         if node.is_removed() || node.is_dir() || node.size < opts.min_bytes {
             continue;
         }
-        let path = tree.full_path(id);
-        if !opts.include_system && scanner::is_critical_windows_path(&path) {
-            continue;
-        }
-        size_buckets
-            .entry(node.size)
-            .or_default()
-            .push(DupCandidate {
-                node_id: id,
-                path,
-                size: node.size,
-                modified_unix_secs: node.modified_unix_secs,
-            });
+        size_buckets.entry(node.size).or_default().push(id as u32);
     }
 
-    // Stage 1: Collapse NTFS hardlinks sharing physical file index & verify live file sizes.
-    let mut partial_candidates: Vec<DupCandidate> = Vec::new();
-    for (expected_size, bucket) in size_buckets {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
-        if bucket.len() < 2 {
-            continue;
-        }
-        let mut seen_ids = HashSet::with_capacity(bucket.len());
-        let mut physical = Vec::with_capacity(bucket.len());
-        for cand in bucket {
-            if let Some((fid, live_len)) = file_identity_and_live_size(&cand.path) {
-                if live_len == expected_size && seen_ids.insert(fid) {
-                    physical.push(cand);
-                }
-            }
-        }
-        if physical.len() >= 2 {
-            partial_candidates.extend(physical);
-        }
-    }
-
-    // Stage 2: 4 KB head+tail partial fingerprint.
+    // Stage 1+2: Resolve paths only for size collisions, collapse hardlinks, and fingerprint in one open.
+    type DupDigestMap = HashMap<(u64, [u8; 32]), Vec<DupFile>>;
+    let mut direct_results: DupDigestMap = HashMap::new();
     let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<DupCandidate>> = HashMap::new();
-    for cand in partial_candidates {
+
+    for (expected_size, ids) in size_buckets {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        if let Ok(fp) = partial_fingerprint(&cand.path, cand.size) {
-            partial_buckets
-                .entry((cand.size, fp))
-                .or_default()
-                .push(cand);
+        if ids.len() < 2 {
+            continue;
+        }
+        let mut candidates = Vec::with_capacity(ids.len());
+        for id in ids {
+            let nid = id as usize;
+            let path = tree.full_path(nid);
+            if !opts.include_system && scanner::is_critical_windows_path(&path) {
+                continue;
+            }
+            candidates.push((nid, path, tree.nodes[nid].modified_unix_secs));
+        }
+        if candidates.len() < 2 {
+            continue;
+        }
+
+        let mut seen_ids = HashSet::with_capacity(candidates.len());
+        for (nid, path, modified_unix_secs) in candidates {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            match identity_and_fingerprint(&path, expected_size) {
+                Some(IdentityFingerprint::Full { fid, digest }) if seen_ids.insert(fid) => {
+                    direct_results
+                        .entry((expected_size, digest))
+                        .or_default()
+                        .push(DupFile {
+                            node_id: nid,
+                            path,
+                            modified_unix_secs,
+                        });
+                }
+                Some(IdentityFingerprint::Partial { fid, fingerprint }) if seen_ids.insert(fid) => {
+                    partial_buckets
+                        .entry((expected_size, fingerprint))
+                        .or_default()
+                        .push(DupCandidate {
+                            node_id: nid,
+                            path,
+                            size: expected_size,
+                            modified_unix_secs,
+                        });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -166,92 +194,96 @@ pub fn find_duplicates(
         }
     }
 
-    if full_candidates.is_empty() {
-        return Ok(Vec::new());
-    }
+    if !full_candidates.is_empty() {
+        // Stage 3: Parallel full-file streaming BLAKE3 hash for partial collisions.
+        let total_candidates = full_candidates.len();
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let hashed_files = Arc::new(AtomicUsize::new(0));
+        let bytes_hashed = Arc::new(AtomicU64::new(0));
+        let results: Arc<Mutex<DupDigestMap>> =
+            Arc::new(Mutex::new(std::mem::take(&mut direct_results)));
+        let candidates_arc = Arc::new(full_candidates);
 
-    // Stage 3: Parallel full-file streaming BLAKE3 hash.
-    let total_candidates = full_candidates.len();
-    let next_idx = Arc::new(AtomicUsize::new(0));
-    let hashed_files = Arc::new(AtomicUsize::new(0));
-    let bytes_hashed = Arc::new(AtomicU64::new(0));
-    type DupDigestMap = HashMap<(u64, [u8; 32]), Vec<DupFile>>;
-    let results: Arc<Mutex<DupDigestMap>> = Arc::new(Mutex::new(HashMap::new()));
-    let candidates_arc = Arc::new(full_candidates);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(total_candidates);
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
-        .min(total_candidates);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let candidates = Arc::clone(&candidates_arc);
-            let next_idx = Arc::clone(&next_idx);
-            let hashed_files = Arc::clone(&hashed_files);
-            let bytes_hashed = Arc::clone(&bytes_hashed);
-            let results = Arc::clone(&results);
-            scope.spawn(move || loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                let Some(cand) = candidates.get(idx) else {
-                    return;
-                };
-                if let Ok(digest) = full_blake3_hash(&cand.path, cancel, &bytes_hashed) {
-                    if let Ok(mut map) = results.lock() {
-                        map.entry((cand.size, digest)).or_default().push(DupFile {
-                            node_id: cand.node_id,
-                            path: cand.path.clone(),
-                            modified_unix_secs: cand.modified_unix_secs,
-                        });
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let candidates = Arc::clone(&candidates_arc);
+                let next_idx = Arc::clone(&next_idx);
+                let hashed_files = Arc::clone(&hashed_files);
+                let bytes_hashed = Arc::clone(&bytes_hashed);
+                let results = Arc::clone(&results);
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; FULL_HASH_BUF];
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(cand) = candidates.get(idx) else {
+                            return;
+                        };
+                        if let Ok(digest) =
+                            full_blake3_hash(&cand.path, &mut buf, cancel, &bytes_hashed)
+                        {
+                            if let Ok(mut map) = results.lock() {
+                                map.entry((cand.size, digest)).or_default().push(DupFile {
+                                    node_id: cand.node_id,
+                                    path: cand.path.clone(),
+                                    modified_unix_secs: cand.modified_unix_secs,
+                                });
+                            }
+                        }
+                        hashed_files.fetch_add(1, Ordering::Relaxed);
                     }
-                }
-                hashed_files.fetch_add(1, Ordering::Relaxed);
-            });
-        }
-
-        if let Some(tx) = progress_tx {
-            let mut last = Instant::now();
-            while hashed_files.load(Ordering::Relaxed) < total_candidates {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                if last.elapsed() >= Duration::from_millis(120) {
-                    let _ = tx.send(DupEvent::Progress(DupProgress {
-                        hashed_files: hashed_files.load(Ordering::Relaxed),
-                        total_candidates,
-                        bytes_hashed: bytes_hashed.load(Ordering::Relaxed),
-                    }));
-                    last = Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(30));
+                });
             }
-        }
-    });
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+            if let Some(tx) = progress_tx {
+                let mut last = Instant::now();
+                while hashed_files.load(Ordering::Relaxed) < total_candidates {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last.elapsed() >= Duration::from_millis(120) {
+                        let _ = tx.send(DupEvent::Progress(DupProgress {
+                            hashed_files: hashed_files.load(Ordering::Relaxed),
+                            total_candidates,
+                            bytes_hashed: bytes_hashed.load(Ordering::Relaxed),
+                        }));
+                        last = Instant::now();
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+
+        direct_results = Arc::try_unwrap(results)
+            .map_err(|_| "Duplicate result lock still shared".to_string())?
+            .into_inner()
+            .map_err(|_| "Duplicate result lock poisoned".to_string())?;
     }
 
-    let map = results
-        .lock()
-        .map_err(|_| "Duplicate result lock poisoned".to_string())?;
-    let mut groups: Vec<DuplicateGroup> = map
-        .iter()
+    let mut groups: Vec<DuplicateGroup> = direct_results
+        .into_iter()
         .filter(|(_, files)| files.len() >= 2)
-        .map(|((size, digest), files)| {
-            let mut sorted = files.clone();
-            sorted.sort_by(|a, b| {
+        .map(|((size, digest), mut files)| {
+            files.sort_by(|a, b| {
                 b.modified_unix_secs
                     .cmp(&a.modified_unix_secs)
                     .then_with(|| a.path.cmp(&b.path))
             });
             DuplicateGroup {
-                hash_hex: blake3::Hash::from_bytes(*digest).to_hex().to_string(),
-                file_size: *size,
-                files: sorted,
+                hash_hex: blake3::Hash::from_bytes(digest).to_hex().to_string(),
+                file_size: size,
+                files,
             }
         })
         .collect();
