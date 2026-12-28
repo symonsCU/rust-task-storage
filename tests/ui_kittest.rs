@@ -1,71 +1,17 @@
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use rust_task_storage::storage::model::{StorageNode, StorageTree};
+use rust_task_storage::storage::model::StorageTree;
 use rust_task_storage::ui::storage::StorageTabController;
 
 fn sample_tree() -> StorageTree {
     let mut tree = StorageTree {
         root_path: r"C:\Sample".into(),
-        nodes: vec![
-            StorageNode {
-                id: 0,
-                parent: None,
-                name: r"C:\Sample".into(),
-                is_dir: true,
-                size: 0,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 1000,
-                ext: String::new(),
-                children: vec![1, 2],
-                removed: false,
-            },
-            StorageNode {
-                id: 1,
-                parent: Some(0),
-                name: "archive.zip".into(),
-                is_dir: false,
-                size: 8_000_000,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 2000,
-                ext: ".zip".into(),
-                children: vec![],
-                removed: false,
-            },
-            StorageNode {
-                id: 2,
-                parent: Some(0),
-                name: "Logs".into(),
-                is_dir: true,
-                size: 0,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 1500,
-                ext: String::new(),
-                children: vec![3],
-                removed: false,
-            },
-            StorageNode {
-                id: 3,
-                parent: Some(2),
-                name: "app.log".into(),
-                is_dir: false,
-                size: 2_000_000,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 2500,
-                ext: ".log".into(),
-                children: vec![],
-                removed: false,
-            },
-        ],
         ..Default::default()
     };
+    let root = tree.push_node(None, r"C:\Sample", true, 0, 1000);
+    tree.push_node(Some(root), "archive.zip", false, 8_000_000, 2000);
+    let logs = tree.push_node(Some(root), "Logs", true, 0, 1500);
+    tree.push_node(Some(logs), "app.log", false, 2_000_000, 2500);
     tree.finalize();
     tree
 }

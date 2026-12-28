@@ -724,12 +724,13 @@ mod tier1_feature_coverage {
         assert_eq!(root.items, 6);
 
         // Children sorted descending by size: sub_a (4608), alpha.log (1024), sub_b (0)
-        assert_eq!(root.children.len(), 3);
-        assert_eq!(tree.nodes[root.children[0]].name, "sub_a");
-        assert_eq!(tree.nodes[root.children[0]].size, 4608);
-        assert_eq!(tree.nodes[root.children[1]].name, "alpha.log");
-        assert_eq!(tree.nodes[root.children[2]].name, "sub_b");
-        assert_eq!(tree.nodes[root.children[2]].size, 0);
+        let children: Vec<usize> = tree.children(0).collect();
+        assert_eq!(children.len(), 3);
+        assert_eq!(tree.node_name(children[0]), "sub_a");
+        assert_eq!(tree.nodes[children[0]].size, 4608);
+        assert_eq!(tree.node_name(children[1]), "alpha.log");
+        assert_eq!(tree.node_name(children[2]), "sub_b");
+        assert_eq!(tree.nodes[children[2]].size, 0);
 
         assert_eq!(tree.ext_stats.len(), 3);
         assert_eq!(tree.ext_stats[0].ext, ".zip");
@@ -738,9 +739,9 @@ mod tier1_feature_coverage {
         assert_eq!(tree.ext_stats[2].ext, ".bin");
 
         assert_eq!(tree.top_files.len(), 3);
-        assert_eq!(tree.nodes[tree.top_files[0]].name, "big.zip");
-        assert_eq!(tree.nodes[tree.top_files[1]].name, "alpha.log");
-        assert_eq!(tree.nodes[tree.top_files[2]].name, "data.bin");
+        assert_eq!(tree.node_name(tree.top_files[0]), "big.zip");
+        assert_eq!(tree.node_name(tree.top_files[1]), "alpha.log");
+        assert_eq!(tree.node_name(tree.top_files[2]), "data.bin");
     }
 
     #[test]
@@ -839,25 +840,22 @@ mod tier1_feature_coverage {
         assert_eq!(tree.nodes[0].files, 2);
         assert_eq!(tree.nodes[0].folders, 1);
 
-        let victim_id = tree
-            .nodes
-            .iter()
-            .find(|n| n.name == "victim_dir")
-            .expect("victim_dir node missing")
-            .id;
+        let victim_id = (0..tree.nodes.len())
+            .find(|&i| tree.node_name(i) == "victim_dir")
+            .expect("victim_dir node missing");
         let victim_path = tree.full_path(victim_id);
         delete_permanently(&victim_path, true).expect("delete_permanently failed");
         assert!(!victim_path.exists());
 
         tree.remove_node(victim_id);
-        assert!(tree.nodes[victim_id].removed);
+        assert!(tree.nodes[victim_id].is_removed());
         assert_eq!(tree.nodes[0].size, 500);
         assert_eq!(tree.nodes[0].files, 1);
         assert_eq!(tree.nodes[0].folders, 0);
         assert_eq!(tree.nodes[0].items, 1);
         assert!(!tree.ext_stats.iter().any(|e| e.ext == ".log"));
         assert_eq!(tree.top_files.len(), 1);
-        assert_eq!(tree.nodes[tree.top_files[0]].name, "keep.txt");
+        assert_eq!(tree.node_name(tree.top_files[0]), "keep.txt");
     }
 
     #[test]
@@ -865,12 +863,9 @@ mod tier1_feature_coverage {
         let dir = TempDirGuard::new("full_path");
         let expected = dir.write_sized_file(r"a\b\c\video.mp4", 128);
         let tree = scan_dir_sync(dir.path()).expect("scan failed");
-        let nid = tree
-            .nodes
-            .iter()
-            .find(|n| n.name == "video.mp4")
-            .expect("video.mp4 missing")
-            .id;
+        let nid = (0..tree.nodes.len())
+            .find(|&i| tree.node_name(i) == "video.mp4")
+            .expect("video.mp4 missing");
         assert_eq!(tree.full_path(nid), expected);
 
         let samples = [
@@ -1023,21 +1018,21 @@ mod tier1_feature_coverage {
 
         let has_deep_file = leaves
             .iter()
-            .any(|l| tree.nodes[l.node_id].name == "deep.bin");
+            .any(|l| tree.node_name(l.node_id) == "deep.bin");
         assert!(
             !has_deep_file,
             "depth-7 file must not appear due to depth < 5 cap"
         );
 
-        let d5_leaf = leaves.iter().find(|l| tree.nodes[l.node_id].name == "d5");
+        let d5_leaf = leaves.iter().find(|l| tree.node_name(l.node_id) == "d5");
         assert!(
-            d5_leaf.is_some_and(|l| tree.nodes[l.node_id].is_dir),
+            d5_leaf.is_some_and(|l| tree.nodes[l.node_id].is_dir()),
             "depth-5 folder d5 should be emitted as a collapsed folder leaf"
         );
 
         let has_tiny_file = leaves
             .iter()
-            .any(|l| tree.nodes[l.node_id].name == "tiny.txt");
+            .any(|l| tree.node_name(l.node_id) == "tiny.txt");
         assert!(
             !has_tiny_file,
             "sub-8px tiny folder must collapse rather than recurse into tiny.txt"
@@ -1554,7 +1549,7 @@ mod tier2_boundary_cases {
 
         tree.remove_node(0);
         tree.remove_node(999_999);
-        assert!(!tree.nodes[0].removed);
+        assert!(!tree.nodes[0].is_removed());
         assert_eq!(tree.nodes[0].size, orig_size);
         assert_eq!(tree.nodes[0].items, orig_items);
     }
@@ -1708,20 +1703,16 @@ mod tier4_scenarios {
         let tree = scan_dir_sync(dir.path()).expect("workspace scan failed");
         assert_eq!(tree.nodes[0].size, 8192 + 16384 + 2048);
         assert_eq!(tree.nodes[0].files, 3);
-        let empty_node = tree
-            .nodes
-            .iter()
-            .find(|n| n.name == "empty_cache")
+        let empty_id = (0..tree.nodes.len())
+            .find(|&i| tree.node_name(i) == "empty_cache")
             .expect("empty_cache folder missing");
+        let empty_node = &tree.nodes[empty_id];
         assert_eq!(empty_node.items, 0);
         assert_eq!(empty_node.size, 0);
 
-        let zip_id = tree
-            .nodes
-            .iter()
-            .find(|n| n.name == "release.zip")
-            .expect("release.zip missing")
-            .id;
+        let zip_id = (0..tree.nodes.len())
+            .find(|&i| tree.node_name(i) == "release.zip")
+            .expect("release.zip missing");
         let zip_path = tree.full_path(zip_id);
 
         // Verify treemap leaves cover all non-empty items cleanly.

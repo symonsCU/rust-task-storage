@@ -120,10 +120,10 @@ fn cmd_scan(args: &[String]) -> i32 {
             tree.scan_duration.as_secs_f32(),
             format_bytes(total_bytes),
         );
-        if let Some(r) = root {
-            for &cid in r.children.iter().take(10) {
+        if tree.root_id().is_some() {
+            for cid in tree.children(0).take(10) {
                 let c = &tree.nodes[cid];
-                println!("  {:>10}  {}", format_bytes(c.size), c.name);
+                println!("  {:>10}  {}", format_bytes(c.size), tree.node_name(cid));
             }
         }
     }

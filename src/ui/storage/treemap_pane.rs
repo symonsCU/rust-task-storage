@@ -12,13 +12,13 @@ impl StorageTabController {
                 let can_up = tree
                     .nodes
                     .get(self.state.treemap_root)
-                    .and_then(|n| n.parent)
+                    .and_then(|n| n.parent_id())
                     .is_some();
                 if ui.add_enabled(can_up, egui::Button::new("Up")).clicked() {
                     if let Some(p) = tree
                         .nodes
                         .get(self.state.treemap_root)
-                        .and_then(|n| n.parent)
+                        .and_then(|n| n.parent_id())
                     {
                         self.state.treemap_root = p;
                     }
@@ -60,7 +60,7 @@ impl StorageTabController {
                     }
                     TreemapAction::OpenFolder(nid) => {
                         if let Some(n) = tree.nodes.get(nid) {
-                            pending_open = Some((tree.full_path(nid), n.is_dir));
+                            pending_open = Some((tree.full_path(nid), n.is_dir()));
                         }
                     }
                     TreemapAction::CopyPath(nid) => {
@@ -68,14 +68,24 @@ impl StorageTabController {
                     }
                     TreemapAction::Recycle(nid) => {
                         if let Some(n) = tree.nodes.get(nid) {
-                            pending_confirm =
-                                Some((nid, n.name.clone(), tree.full_path(nid), n.size, false));
+                            pending_confirm = Some((
+                                nid,
+                                tree.node_name(nid).to_owned(),
+                                tree.full_path(nid),
+                                n.size,
+                                false,
+                            ));
                         }
                     }
                     TreemapAction::PermanentDelete(nid) => {
                         if let Some(n) = tree.nodes.get(nid) {
-                            pending_confirm =
-                                Some((nid, n.name.clone(), tree.full_path(nid), n.size, true));
+                            pending_confirm = Some((
+                                nid,
+                                tree.node_name(nid).to_owned(),
+                                tree.full_path(nid),
+                                n.size,
+                                true,
+                            ));
                         }
                     }
                 }

@@ -153,16 +153,17 @@ impl StorageTabController {
                     row.set_selected(is_selected);
 
                     let parent_size = node
-                        .parent
+                        .parent_id()
                         .and_then(|p| tree.nodes.get(p))
                         .map(|p| p.size)
                         .unwrap_or(node.size)
                         .max(1);
                     let pct = (node.size as f64 / parent_size as f64).clamp(0.0, 1.0) as f32;
+                    let node_name = tree.node_name(nid);
 
                     row.col(|ui| {
                         ui.add_space((depth as f32) * 14.0);
-                        if node.is_dir && !node.children.is_empty() {
+                        if node.is_dir() && node.has_children() {
                             let is_open = self.state.expanded.contains(&nid);
                             let (chev_rect, chev_resp) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
@@ -196,12 +197,12 @@ impl StorageTabController {
 
                         draw_icon(
                             ui,
-                            if node.is_dir {
+                            if node.is_dir() {
                                 UiIcon::Folder
                             } else {
                                 UiIcon::File
                             },
-                            if node.is_dir {
+                            if node.is_dir() {
                                 theme::FOLDER_TINT
                             } else {
                                 theme::FILE_TINT
@@ -209,23 +210,23 @@ impl StorageTabController {
                             12.0,
                         );
 
-                        let name_color = if node.is_dir {
+                        let name_color = if node.is_dir() {
                             theme::TEXT_PRIMARY
                         } else {
                             theme::TEXT_SECONDARY
                         };
                         let resp = ui.selectable_label(
                             is_selected,
-                            RichText::new(&node.name).color(name_color),
+                            RichText::new(node_name).color(name_color),
                         );
                         if resp.clicked() || resp.secondary_clicked() {
                             select_node = Some(nid);
                         }
-                        if resp.double_clicked() && node.is_dir {
+                        if resp.double_clicked() && node.is_dir() {
                             drill_node = Some(nid);
                         }
                         resp.context_menu(|ui| {
-                            if node.is_dir && ui.button("Drill Down in Treemap").clicked() {
+                            if node.is_dir() && ui.button("Drill Down in Treemap").clicked() {
                                 drill_node = Some(nid);
                                 ui.close();
                             }
@@ -234,7 +235,7 @@ impl StorageTabController {
                                 ui.close();
                             }
                             if ui.button("Open in Explorer").clicked() {
-                                open_node = Some((tree.full_path(nid), node.is_dir));
+                                open_node = Some((tree.full_path(nid), node.is_dir()));
                                 ui.close();
                             }
                             if ui.button("Copy Path").clicked() {
@@ -247,7 +248,7 @@ impl StorageTabController {
                                 if ui.button("Move to Recycle Bin...").clicked() {
                                     confirm_del = Some((
                                         nid,
-                                        node.name.clone(),
+                                        node_name.to_owned(),
                                         tree.full_path(nid),
                                         node.size,
                                         false,
@@ -263,7 +264,7 @@ impl StorageTabController {
                                 {
                                     confirm_del = Some((
                                         nid,
-                                        node.name.clone(),
+                                        node_name.to_owned(),
                                         tree.full_path(nid),
                                         node.size,
                                         true,
@@ -356,9 +357,10 @@ impl StorageTabController {
             .copied()
             .filter(|&nid| {
                 let n = &tree.nodes[nid];
-                !n.removed
-                    && ext_filter.is_none_or(|e| n.ext == e)
-                    && (query.is_empty() || n.name.to_ascii_lowercase().contains(&query))
+                !n.is_removed()
+                    && ext_filter.is_none_or(|e| tree.node_ext_matches(nid, e))
+                    && (query.is_empty()
+                        || tree.node_name(nid).to_ascii_lowercase().contains(&query))
             })
             .collect();
 
@@ -392,7 +394,7 @@ impl StorageTabController {
 
                     row.col(|ui| {
                         draw_icon(ui, UiIcon::File, theme::FILE_TINT, 12.0);
-                        let resp = ui.selectable_label(is_selected, &node.name);
+                        let resp = ui.selectable_label(is_selected, tree.node_name(nid));
                         if resp.clicked() || resp.secondary_clicked() {
                             select_node = Some(nid);
                         }

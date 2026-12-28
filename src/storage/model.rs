@@ -28,20 +28,121 @@ impl DriveInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+pub const NONE_NODE: u32 = u32::MAX;
+const FLAG_IS_DIR: u8 = 1 << 0;
+const FLAG_REMOVED: u8 = 1 << 1;
+
+#[derive(Clone, Copy, Debug)]
 pub struct StorageNode {
-    pub id: usize,
-    pub parent: Option<usize>,
-    pub name: String,
-    pub is_dir: bool,
     pub size: u64,
-    pub items: u64,
-    pub files: u64,
-    pub folders: u64,
     pub modified_unix_secs: i64,
-    pub ext: String,
-    pub children: Vec<usize>,
-    pub removed: bool,
+    pub parent: u32,
+    pub name_off: u32,
+    pub items: u32,
+    pub files: u32,
+    pub folders: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub name_len: u16,
+    pub flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<StorageNode>() == 48);
+
+impl StorageNode {
+    #[inline]
+    pub fn new(
+        parent: u32,
+        name_off: u32,
+        name_len: u16,
+        is_dir: bool,
+        size: u64,
+        modified_unix_secs: i64,
+    ) -> Self {
+        Self {
+            size,
+            modified_unix_secs,
+            parent,
+            name_off,
+            items: 0,
+            files: 0,
+            folders: 0,
+            first_child: NONE_NODE,
+            next_sibling: NONE_NODE,
+            name_len,
+            flags: if is_dir { FLAG_IS_DIR } else { 0 },
+        }
+    }
+
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        (self.flags & FLAG_IS_DIR) != 0
+    }
+
+    #[inline]
+    pub fn is_removed(&self) -> bool {
+        (self.flags & FLAG_REMOVED) != 0
+    }
+
+    #[inline]
+    pub fn set_removed(&mut self) {
+        self.flags |= FLAG_REMOVED;
+    }
+
+    #[inline]
+    pub fn parent_id(&self) -> Option<usize> {
+        if self.parent == NONE_NODE {
+            None
+        } else {
+            Some(self.parent as usize)
+        }
+    }
+
+    #[inline]
+    pub fn has_children(&self) -> bool {
+        self.first_child != NONE_NODE
+    }
+}
+
+pub struct ChildIter<'a> {
+    nodes: &'a [StorageNode],
+    cur: u32,
+}
+
+impl Iterator for ChildIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur == NONE_NODE {
+            return None;
+        }
+        let id = self.cur as usize;
+        self.cur = self.nodes.get(id).map_or(NONE_NODE, |n| n.next_sibling);
+        Some(id)
+    }
+}
+
+/// Returns the extension slice including leading `.` (preserving original case),
+/// matching `Path::new(name).extension()` semantics.
+#[inline]
+pub fn ext_slice(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'.' {
+            if i == 0 || bytes[i - 1] == b'\\' || bytes[i - 1] == b'/' {
+                return "";
+            }
+            return &name[i..];
+        }
+        if b == b'\\' || b == b'/' {
+            return "";
+        }
+    }
+    ""
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +166,7 @@ pub enum ScanSource {
 pub struct StorageTree {
     pub root_path: String,
     pub nodes: Vec<StorageNode>,
+    pub name_arena: String,
     pub ext_stats: Vec<ExtStat>,
     pub top_files: Vec<usize>,
     pub scan_duration: Duration,
@@ -80,11 +182,76 @@ impl StorageTree {
         }
     }
 
+    #[inline]
+    pub fn node_name(&self, id: usize) -> &str {
+        let Some(n) = self.nodes.get(id) else {
+            return "";
+        };
+        let start = n.name_off as usize;
+        let end = start + n.name_len as usize;
+        self.name_arena.get(start..end).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn node_ext_raw(&self, id: usize) -> &str {
+        ext_slice(self.node_name(id))
+    }
+
+    #[inline]
+    pub fn node_ext_matches(&self, id: usize, ext_lower: &str) -> bool {
+        self.node_ext_raw(id).eq_ignore_ascii_case(ext_lower)
+    }
+
+    #[inline]
+    pub fn children(&self, id: usize) -> ChildIter<'_> {
+        let first = self.nodes.get(id).map_or(NONE_NODE, |n| n.first_child);
+        ChildIter {
+            nodes: &self.nodes,
+            cur: first,
+        }
+    }
+
+    #[inline]
+    pub fn push_node(
+        &mut self,
+        parent: Option<usize>,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+        modified_unix_secs: i64,
+    ) -> usize {
+        let off = self.name_arena.len() as u32;
+        let mut len = name.len().min(u16::MAX as usize);
+        while !name.is_char_boundary(len) {
+            len -= 1;
+        }
+        self.name_arena.push_str(&name[..len]);
+        let id = self.nodes.len();
+        let pid = parent.map_or(NONE_NODE, |p| p as u32);
+        let mut node = StorageNode::new(pid, off, len as u16, is_dir, size, modified_unix_secs);
+        if let Some(p) = parent {
+            if let Some(pnode) = self.nodes.get_mut(p) {
+                node.next_sibling = pnode.first_child;
+                pnode.first_child = id as u32;
+            }
+        }
+        self.nodes.push(node);
+        id
+    }
+
+    #[inline]
+    pub fn link_child(&mut self, parent_id: usize, child_id: usize) {
+        let first = self.nodes[parent_id].first_child;
+        self.nodes[child_id].parent = parent_id as u32;
+        self.nodes[child_id].next_sibling = first;
+        self.nodes[parent_id].first_child = child_id as u32;
+    }
+
     pub fn full_path(&self, mut id: usize) -> PathBuf {
         let mut parts = Vec::new();
         while let Some(node) = self.nodes.get(id) {
-            parts.push(node.name.as_str());
-            match node.parent {
+            parts.push(self.node_name(id));
+            match node.parent_id() {
                 Some(p) => id = p,
                 None => break,
             }
@@ -105,42 +272,51 @@ impl StorageTree {
         }
 
         // Bottom-up pass: nodes are appended arbitrarily across workers, so compute depth order via BFS from root.
-        let mut order = Vec::with_capacity(self.nodes.len());
-        let mut visited = vec![false; self.nodes.len()];
-        order.push(0usize);
+        let n_nodes = self.nodes.len();
+        let mut order = Vec::with_capacity(n_nodes);
+        let mut visited = vec![false; n_nodes];
+        order.push(0u32);
         visited[0] = true;
         let mut idx = 0usize;
         while idx < order.len() {
-            let nid = order[idx];
+            let nid = order[idx] as usize;
             idx += 1;
-            for &cid in &self.nodes[nid].children {
+            let mut cur = self.nodes[nid].first_child;
+            while cur != NONE_NODE {
+                let cid = cur as usize;
+                cur = self.nodes[cid].next_sibling;
                 if cid < visited.len() && !visited[cid] {
                     visited[cid] = true;
-                    order.push(cid);
+                    order.push(cid as u32);
                 }
             }
         }
 
-        for &nid in order.iter().rev() {
-            if self.nodes[nid].removed || !self.nodes[nid].is_dir {
+        let mut sort_scratch: Vec<u32> = Vec::new();
+        for &nid_u32 in order.iter().rev() {
+            let nid = nid_u32 as usize;
+            if self.nodes[nid].is_removed() || !self.nodes[nid].is_dir() {
                 continue;
             }
             let mut size = 0u64;
-            let mut items = 0u64;
-            let mut files = 0u64;
-            let mut folders = 0u64;
+            let mut items = 0u32;
+            let mut files = 0u32;
+            let mut folders = 0u32;
             let mut latest_mod = self.nodes[nid].modified_unix_secs;
 
-            let child_len = self.nodes[nid].children.len();
-            for i in 0..child_len {
-                let cid = self.nodes[nid].children[i];
+            sort_scratch.clear();
+            let mut cur = self.nodes[nid].first_child;
+            while cur != NONE_NODE {
+                let cid = cur as usize;
                 let c = &self.nodes[cid];
-                if c.removed {
+                cur = c.next_sibling;
+                if c.is_removed() {
                     continue;
                 }
+                sort_scratch.push(cid as u32);
                 size = size.saturating_add(c.size);
                 items = items.saturating_add(1).saturating_add(c.items);
-                if c.is_dir {
+                if c.is_dir() {
                     folders = folders.saturating_add(1).saturating_add(c.folders);
                     files = files.saturating_add(c.files);
                 } else {
@@ -151,26 +327,28 @@ impl StorageTree {
                 }
             }
 
+            if sort_scratch.len() > 1 {
+                sort_scratch.sort_unstable_by(|&a, &b| {
+                    self.nodes[b as usize]
+                        .size
+                        .cmp(&self.nodes[a as usize].size)
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+
             let n = &mut self.nodes[nid];
             n.size = size;
             n.items = items;
             n.files = files;
             n.folders = folders;
             n.modified_unix_secs = latest_mod;
-        }
 
-        for nid in 0..self.nodes.len() {
-            if self.nodes[nid].is_dir && !self.nodes[nid].children.is_empty() {
-                let mut children = std::mem::take(&mut self.nodes[nid].children);
-                children.retain(|&c| !self.nodes[c].removed);
-                children.sort_unstable_by(|&a, &b| {
-                    self.nodes[b]
-                        .size
-                        .cmp(&self.nodes[a].size)
-                        .then_with(|| a.cmp(&b))
-                });
-                self.nodes[nid].children = children;
+            let mut head = NONE_NODE;
+            for &cid in sort_scratch.iter().rev() {
+                self.nodes[cid as usize].next_sibling = head;
+                head = cid;
             }
+            self.nodes[nid].first_child = head;
         }
 
         self.rebuild_ext_and_top_files();
@@ -184,25 +362,41 @@ impl StorageTree {
             .map(|n| n.files as usize)
             .unwrap_or(0)
             .min(self.nodes.len());
-        let mut ext_map: HashMap<&str, (u64, u64)> = HashMap::new();
+        let mut ext_map: HashMap<String, (u64, u64)> = HashMap::new();
         let mut files: Vec<usize> = Vec::with_capacity(est_files);
+        let mut ext_buf = String::with_capacity(16);
 
-        for node in &self.nodes {
-            if node.removed || node.is_dir {
+        for id in 0..self.nodes.len() {
+            let node = &self.nodes[id];
+            if node.is_removed() || node.is_dir() {
                 continue;
             }
-            let entry = ext_map.entry(node.ext.as_str()).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(node.size);
-            entry.1 = entry.1.saturating_add(1);
-            files.push(node.id);
+            let raw_ext = self.node_ext_raw(id);
+            if raw_ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                ext_buf.clear();
+                ext_buf.push_str(raw_ext);
+                ext_buf.make_ascii_lowercase();
+                if let Some(entry) = ext_map.get_mut(ext_buf.as_str()) {
+                    entry.0 = entry.0.saturating_add(node.size);
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    ext_map.insert(ext_buf.clone(), (node.size, 1));
+                }
+            } else if let Some(entry) = ext_map.get_mut(raw_ext) {
+                entry.0 = entry.0.saturating_add(node.size);
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                ext_map.insert(raw_ext.to_owned(), (node.size, 1));
+            }
+            files.push(id);
         }
 
         let mut stats: Vec<ExtStat> = ext_map
             .into_iter()
             .map(|(ext, (size, count))| {
-                let (rgb, desc) = ext_color_and_desc(ext);
+                let (rgb, desc) = ext_color_and_desc(&ext);
                 ExtStat {
-                    ext: ext.to_owned(),
+                    ext,
                     description: desc.to_string(),
                     rgb,
                     size,
@@ -239,29 +433,51 @@ impl StorageTree {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
-        if node.removed || id == 0 {
+        if node.is_removed() || id == 0 {
             return;
         }
         let delta_size = node.size;
-        let delta_items = 1 + node.items;
-        let delta_files = if node.is_dir { node.files } else { 1 };
-        let delta_folders = if node.is_dir { 1 + node.folders } else { 0 };
-        let parent_id = node.parent;
+        let delta_items = node.items.saturating_add(1);
+        let delta_files = if node.is_dir() { node.files } else { 1 };
+        let delta_folders = if node.is_dir() {
+            node.folders.saturating_add(1)
+        } else {
+            0
+        };
+        let parent_id = node.parent_id();
 
-        // Mark subtree removed
         let mut stack = vec![id];
         while let Some(nid) = stack.pop() {
+            let mut next = NONE_NODE;
             if let Some(n) = self.nodes.get_mut(nid) {
-                if !n.removed {
-                    n.removed = true;
-                    stack.extend(n.children.iter().copied());
+                if !n.is_removed() {
+                    n.set_removed();
+                    next = n.first_child;
                 }
+            }
+            while next != NONE_NODE {
+                let cid = next as usize;
+                stack.push(cid);
+                next = self.nodes.get(cid).map_or(NONE_NODE, |c| c.next_sibling);
             }
         }
 
         if let Some(pid) = parent_id {
-            if let Some(p) = self.nodes.get_mut(pid) {
-                p.children.retain(|&c| c != id);
+            let mut prev = NONE_NODE;
+            let mut cur = self.nodes[pid].first_child;
+            while cur != NONE_NODE {
+                let next = self.nodes[cur as usize].next_sibling;
+                if cur as usize == id {
+                    if prev == NONE_NODE {
+                        self.nodes[pid].first_child = next;
+                    } else {
+                        self.nodes[prev as usize].next_sibling = next;
+                    }
+                    self.nodes[cur as usize].next_sibling = NONE_NODE;
+                    break;
+                }
+                prev = cur;
+                cur = next;
             }
         }
 
@@ -272,7 +488,7 @@ impl StorageTree {
                 p.items = p.items.saturating_sub(delta_items);
                 p.files = p.files.saturating_sub(delta_files);
                 p.folders = p.folders.saturating_sub(delta_folders);
-                cur = p.parent;
+                cur = p.parent_id();
             } else {
                 break;
             }
@@ -516,98 +732,34 @@ mod tests {
     fn tree_finalize_and_remove_updates_sizes() {
         let mut tree = StorageTree {
             root_path: r"C:\Test".into(),
-            nodes: vec![
-                StorageNode {
-                    id: 0,
-                    parent: None,
-                    name: r"C:\Test".into(),
-                    is_dir: true,
-                    size: 0,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: 100,
-                    ext: String::new(),
-                    children: vec![1, 2],
-                    removed: false,
-                },
-                StorageNode {
-                    id: 1,
-                    parent: Some(0),
-                    name: "big.bin".into(),
-                    is_dir: false,
-                    size: 1000,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: 200,
-                    ext: ".bin".into(),
-                    children: vec![],
-                    removed: false,
-                },
-                StorageNode {
-                    id: 2,
-                    parent: Some(0),
-                    name: "sub".into(),
-                    is_dir: true,
-                    size: 0,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: 150,
-                    ext: String::new(),
-                    children: vec![3],
-                    removed: false,
-                },
-                StorageNode {
-                    id: 3,
-                    parent: Some(2),
-                    name: "small.txt".into(),
-                    is_dir: false,
-                    size: 250,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: 300,
-                    ext: ".txt".into(),
-                    children: vec![],
-                    removed: false,
-                },
-            ],
             ..Default::default()
         };
+        let root = tree.push_node(None, r"C:\Test", true, 0, 100);
+        let big = tree.push_node(Some(root), "big.bin", false, 1000, 200);
+        let sub = tree.push_node(Some(root), "sub", true, 0, 150);
+        let _small = tree.push_node(Some(sub), "small.txt", false, 250, 300);
 
         tree.finalize();
         assert_eq!(tree.nodes[0].size, 1250);
         assert_eq!(tree.nodes[0].files, 2);
         assert_eq!(tree.nodes[0].folders, 1);
         assert_eq!(tree.nodes[0].items, 3);
-        assert_eq!(tree.nodes[2].size, 250);
+        assert_eq!(tree.nodes[sub].size, 250);
 
-        tree.remove_node(1);
+        tree.remove_node(big);
         assert_eq!(tree.nodes[0].size, 250);
         assert_eq!(tree.nodes[0].files, 1);
         assert_eq!(tree.nodes[0].items, 2);
-        assert!(tree.nodes[1].removed);
+        assert!(tree.nodes[big].is_removed());
     }
 
     fn build_synthetic_file_tree(file_sizes: &[u64]) -> StorageTree {
-        let mut nodes = Vec::with_capacity(1 + file_sizes.len());
-        let children: Vec<usize> = (1..=file_sizes.len()).collect();
-        nodes.push(StorageNode {
-            id: 0,
-            parent: None,
-            name: r"C:\Synth".into(),
-            is_dir: true,
-            size: 0,
-            items: 0,
-            files: 0,
-            folders: 0,
-            modified_unix_secs: 0,
-            ext: String::new(),
-            children,
-            removed: false,
-        });
+        let mut tree = StorageTree {
+            root_path: r"C:\Synth".into(),
+            nodes: Vec::with_capacity(1 + file_sizes.len()),
+            ..Default::default()
+        };
+        tree.push_node(None, r"C:\Synth", true, 0, 0);
         for (idx, &sz) in file_sizes.iter().enumerate() {
             let ext = if idx % 3 == 0 {
                 ".bin"
@@ -616,26 +768,9 @@ mod tests {
             } else {
                 ""
             };
-            nodes.push(StorageNode {
-                id: idx + 1,
-                parent: Some(0),
-                name: format!("file_{idx}{ext}"),
-                is_dir: false,
-                size: sz,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: idx as i64,
-                ext: ext.to_owned(),
-                children: Vec::new(),
-                removed: false,
-            });
+            tree.push_node(Some(0), &format!("file_{idx}{ext}"), false, sz, idx as i64);
         }
-        StorageTree {
-            root_path: r"C:\Synth".into(),
-            nodes,
-            ..Default::default()
-        }
+        tree
     }
 
     #[test]
@@ -660,7 +795,7 @@ mod tests {
                 tree.top_files, expected,
                 "top_files mismatch for count={count}"
             );
-            assert_eq!(tree.nodes[0].files, count as u64);
+            assert_eq!(tree.nodes[0].files, count as u32);
             let ext_total_files: u64 = tree.ext_stats.iter().map(|e| e.files).sum();
             let ext_total_bytes: u64 = tree.ext_stats.iter().map(|e| e.size).sum();
             assert_eq!(ext_total_files, count as u64);

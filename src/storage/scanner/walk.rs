@@ -13,9 +13,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 
-use crate::platform::win_util::{filetime_to_u64, wide_slice_to_string};
+use crate::platform::win_util::filetime_to_u64;
 
-use super::super::model::{ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree};
+use super::super::model::{
+    ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree, NONE_NODE,
+};
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
@@ -38,6 +40,7 @@ const ROOT_REF: NodeRef = NodeRef {
 struct WorkerResult {
     nodes: Vec<StorageNode>,
     parents: Vec<NodeRef>,
+    name_arena: String,
 }
 
 struct WorkQueue {
@@ -351,21 +354,27 @@ fn spawn_scan_impl(
 
             let total_children: usize =
                 worker_results.iter().flatten().map(|r| r.nodes.len()).sum();
+            let total_name_bytes: usize = display_root.len()
+                + worker_results
+                    .iter()
+                    .flatten()
+                    .map(|r| r.name_arena.len())
+                    .sum::<usize>();
             let mut raw_nodes = Vec::with_capacity(1 + total_children);
-            raw_nodes.push(StorageNode {
-                id: 0,
-                parent: None,
-                name: display_root.clone(),
-                is_dir: true,
-                size: 0,
-                items: 0,
-                files: 0,
-                folders: 0,
-                modified_unix_secs: 0,
-                ext: String::new(),
-                children: Vec::new(),
-                removed: false,
-            });
+            let mut name_arena = String::with_capacity(total_name_bytes);
+            let mut root_name_len = display_root.len().min(u16::MAX as usize);
+            while !display_root.is_char_boundary(root_name_len) {
+                root_name_len -= 1;
+            }
+            name_arena.push_str(&display_root[..root_name_len]);
+            raw_nodes.push(StorageNode::new(
+                NONE_NODE,
+                0,
+                root_name_len as u16,
+                true,
+                0,
+                0,
+            ));
 
             let mut offsets = vec![0usize; workers];
             let mut cur_offset = 1usize;
@@ -376,33 +385,33 @@ fn spawn_scan_impl(
                 }
             }
 
-            for (w, res_opt) in worker_results.into_iter().enumerate() {
+            for res_opt in worker_results {
                 let Some(res) = res_opt else { continue };
-                let base = offsets[w];
-                for (local_i, (mut node, parent_ref)) in
-                    res.nodes.into_iter().zip(res.parents).enumerate()
-                {
-                    let global_id = base + local_i;
+                let name_base = name_arena.len() as u32;
+                name_arena.push_str(&res.name_arena);
+                for (mut node, parent_ref) in res.nodes.into_iter().zip(res.parents) {
                     let parent_id = if parent_ref.worker == ROOT_REF.worker {
                         0usize
                     } else {
                         offsets[parent_ref.worker as usize] + parent_ref.local_idx as usize
                     };
-                    node.id = global_id;
-                    node.parent = Some(parent_id);
+                    node.name_off = node.name_off.saturating_add(name_base);
+                    node.parent = parent_id as u32;
                     raw_nodes.push(node);
                 }
             }
 
             for id in 1..raw_nodes.len() {
-                if let Some(pid) = raw_nodes[id].parent {
-                    raw_nodes[pid].children.push(id);
-                }
+                let parent_id = raw_nodes[id].parent as usize;
+                let first = raw_nodes[parent_id].first_child;
+                raw_nodes[id].next_sibling = first;
+                raw_nodes[parent_id].first_child = id as u32;
             }
 
             let mut tree = StorageTree {
                 root_path: display_root,
                 nodes: raw_nodes,
+                name_arena,
                 ext_stats: Vec::new(),
                 top_files: Vec::new(),
                 scan_duration: Duration::ZERO,
@@ -432,6 +441,7 @@ fn scan_worker(
 ) -> WorkerResult {
     let mut local_nodes = Vec::new();
     let mut local_parents = Vec::new();
+    let mut local_name_arena = String::new();
     let mut local_stack: Vec<(NodeRef, PathBuf)> = Vec::new();
     let mut subdirs: Vec<(NodeRef, PathBuf)> = Vec::new();
     let mut pattern_wide: Vec<u16> = Vec::with_capacity(260);
@@ -502,6 +512,7 @@ fn scan_worker(
             &mut pattern_wide,
             &mut local_nodes,
             &mut local_parents,
+            &mut local_name_arena,
             &mut subdirs,
         );
 
@@ -551,19 +562,7 @@ fn scan_worker(
     WorkerResult {
         nodes: local_nodes,
         parents: local_parents,
-    }
-}
-
-pub(crate) fn extract_lowercase_ext(name: &str) -> String {
-    match Path::new(name).extension().and_then(|e| e.to_str()) {
-        Some(ext) => {
-            let mut out = String::with_capacity(1 + ext.len());
-            out.push('.');
-            out.push_str(ext);
-            out.make_ascii_lowercase();
-            out
-        }
-        None => String::new(),
+        name_arena: local_name_arena,
     }
 }
 
@@ -620,6 +619,7 @@ fn scan_single_dir(
     pattern_wide: &mut Vec<u16>,
     local_nodes: &mut Vec<StorageNode>,
     local_parents: &mut Vec<NodeRef>,
+    local_name_arena: &mut String,
     subdirs: &mut Vec<(NodeRef, PathBuf)>,
 ) -> (u64, u64, u64) {
     populate_find_pattern(dir_path, cwd, cwd_wide_len, pattern_wide);
@@ -660,28 +660,27 @@ fn scan_single_dir(
         let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
         if !is_dot && !is_dotdot && !is_reparse {
-            let name = wide_slice_to_string(c);
+            let name_off = local_name_arena.len() as u32;
+            let mut end = 0usize;
+            while end < c.len() && c[end] != 0 {
+                end += 1;
+            }
+            for ch in std::char::decode_utf16(c[..end].iter().copied()) {
+                local_name_arena.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            let name_len = (local_name_arena.len() as u32 - name_off).min(u16::MAX as u32) as u16;
+            let name_slice =
+                &local_name_arena[name_off as usize..name_off as usize + name_len as usize];
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
             let modified = filetime_to_unix_secs(data.ftLastWriteTime);
             let local_idx = local_nodes.len() as u32;
 
             if is_dir {
                 folder_cnt += 1;
-                let sub_path = dir_path.join(&name);
-                local_nodes.push(StorageNode {
-                    id: 0,
-                    parent: None,
-                    name,
-                    is_dir: true,
-                    size: 0,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: modified,
-                    ext: String::new(),
-                    children: Vec::new(),
-                    removed: false,
-                });
+                let sub_path = dir_path.join(name_slice);
+                local_nodes.push(StorageNode::new(
+                    NONE_NODE, name_off, name_len, true, 0, modified,
+                ));
                 local_parents.push(dir_ref);
                 subdirs.push((
                     NodeRef {
@@ -694,21 +693,9 @@ fn scan_single_dir(
                 let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                 file_cnt += 1;
                 byte_sum = byte_sum.saturating_add(size);
-                let ext = extract_lowercase_ext(&name);
-                local_nodes.push(StorageNode {
-                    id: 0,
-                    parent: None,
-                    name,
-                    is_dir: false,
-                    size,
-                    items: 0,
-                    files: 0,
-                    folders: 0,
-                    modified_unix_secs: modified,
-                    ext,
-                    children: Vec::new(),
-                    removed: false,
-                });
+                local_nodes.push(StorageNode::new(
+                    NONE_NODE, name_off, name_len, false, size, modified,
+                ));
                 local_parents.push(dir_ref);
             }
         }
@@ -731,6 +718,7 @@ fn scan_single_dir(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::platform::win_util::wide_slice_to_string;
     use std::sync::mpsc;
 
     pub struct TempDirFixture {
@@ -792,12 +780,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn extract_lowercase_ext_matches_path_extension_semantics() {
-        assert_eq!(extract_lowercase_ext(".gitignore"), "");
-        assert_eq!(extract_lowercase_ext("noext"), "");
-        assert_eq!(extract_lowercase_ext("foo."), ".");
-        assert_eq!(extract_lowercase_ext("ARCHIVE.ZIP"), ".zip");
-        assert_eq!(extract_lowercase_ext(".foo.TAR.GZ"), ".gz");
+    fn ext_slice_matches_path_extension_semantics() {
+        use crate::storage::model::ext_slice;
+        assert_eq!(ext_slice(".gitignore"), "");
+        assert_eq!(ext_slice("noext"), "");
+        assert_eq!(ext_slice("foo."), ".");
+        assert_eq!(ext_slice("ARCHIVE.ZIP"), ".ZIP");
+        assert_eq!(ext_slice(".foo.TAR.GZ"), ".GZ");
     }
 
     #[test]
@@ -845,17 +834,16 @@ pub(super) mod tests {
         assert_eq!(tree.nodes[0].files, 5);
         assert_eq!(tree.nodes[0].folders, 6);
 
-        // Verify id == index and bidirectional parent/children links across worker arenas
+        // Verify bidirectional parent/children links across worker arenas
         for (idx, node) in tree.nodes.iter().enumerate() {
-            assert_eq!(node.id, idx);
             if idx == 0 {
-                assert_eq!(node.parent, None);
+                assert_eq!(node.parent_id(), None);
             } else {
-                let pid = node.parent.expect("non-root node has parent");
-                assert!(tree.nodes[pid].children.contains(&idx));
+                let pid = node.parent_id().expect("non-root node has parent");
+                assert!(tree.children(pid).any(|c| c == idx));
             }
-            for &cid in &node.children {
-                assert_eq!(tree.nodes[cid].parent, Some(idx));
+            for cid in tree.children(idx) {
+                assert_eq!(tree.nodes[cid].parent_id(), Some(idx));
             }
         }
 

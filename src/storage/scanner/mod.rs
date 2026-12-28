@@ -8,7 +8,6 @@ pub use delete::{
 };
 pub use drives::{enumerate_drives, spawn_enumerate_drives};
 pub use safety::is_critical_windows_path;
-pub(crate) use walk::extract_lowercase_ext;
 pub use walk::spawn_scan;
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ impl StorageTabController {
                         matches!(modal.action, StorageConfirmAction::PermanentDeleteNode(_));
                     if let Some(tree) = &self.state.tree {
                         let path = tree.full_path(nid);
-                        let is_dir = tree.nodes.get(nid).is_some_and(|n| n.is_dir);
+                        let is_dir = tree.nodes.get(nid).is_some_and(|n| n.is_dir());
                         let ctx_clone = ctx.clone();
                         let repaint: Arc<dyn Fn() + Send + Sync> =
                             Arc::new(move || ctx_clone.request_repaint());

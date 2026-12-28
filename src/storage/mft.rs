@@ -16,7 +16,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use crate::actions::is_process_elevated;
 use crate::platform::win_util::{to_wide_null, wide_slice_to_string};
 
-use super::model::{ScanEvent, ScanProgress, ScanSource, StorageNode, StorageTree};
+use super::model::{ScanEvent, ScanProgress, ScanSource, StorageTree};
 
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 const MFT_RECORD_MAGIC: [u8; 4] = *b"FILE";
@@ -477,49 +477,31 @@ pub fn try_scan_ntfs_mft(
 
     // Build StorageTree from MFT entries (record 5 is root)
     let mut ref_to_node: HashMap<u64, usize> = HashMap::with_capacity(mft_entries.len());
-    let mut nodes: Vec<StorageNode> = Vec::with_capacity(mft_entries.len() + 1);
-    nodes.push(StorageNode {
-        id: 0,
-        parent: None,
-        name: root_slash.clone(),
-        is_dir: true,
-        size: 0,
-        items: 0,
-        files: 0,
-        folders: 0,
-        modified_unix_secs: 0,
-        ext: String::new(),
-        children: Vec::new(),
-        removed: false,
-    });
+    let mut tree = StorageTree {
+        root_path: root_slash.clone(),
+        nodes: Vec::with_capacity(mft_entries.len() + 1),
+        name_arena: String::with_capacity(mft_entries.len().saturating_mul(16) + root_slash.len()),
+        ext_stats: Vec::new(),
+        top_files: Vec::new(),
+        scan_duration: Duration::ZERO,
+        scan_source: ScanSource::NtfsMft,
+    };
+    tree.push_node(None, &root_slash, true, 0, 0);
     ref_to_node.insert(ROOT_MFT_REF, 0);
 
     for (mft_ref, rec) in &mft_entries {
         if *mft_ref == ROOT_MFT_REF {
-            nodes[0].modified_unix_secs = rec.modified_unix_secs;
+            tree.nodes[0].modified_unix_secs = rec.modified_unix_secs;
             continue;
         }
-        let nid = nodes.len();
+        let nid = tree.push_node(
+            None,
+            &rec.name,
+            rec.is_dir,
+            if rec.is_dir { 0 } else { rec.size },
+            rec.modified_unix_secs,
+        );
         ref_to_node.insert(*mft_ref, nid);
-        let ext = if rec.is_dir {
-            String::new()
-        } else {
-            super::scanner::extract_lowercase_ext(&rec.name)
-        };
-        nodes.push(StorageNode {
-            id: nid,
-            parent: None,
-            name: rec.name.clone(),
-            is_dir: rec.is_dir,
-            size: if rec.is_dir { 0 } else { rec.size },
-            items: 0,
-            files: 0,
-            folders: 0,
-            modified_unix_secs: rec.modified_unix_secs,
-            ext,
-            children: Vec::new(),
-            removed: false,
-        });
     }
 
     for (mft_ref, rec) in &mft_entries {
@@ -530,23 +512,14 @@ pub fn try_scan_ntfs_mft(
             continue;
         };
         if let Some(&pid) = ref_to_node.get(&rec.parent_index) {
-            if pid != nid && nodes[pid].is_dir {
-                nodes[nid].parent = Some(pid);
-                nodes[pid].children.push(nid);
+            if pid != nid && tree.nodes[pid].is_dir() {
+                tree.link_child(pid, nid);
                 continue;
             }
         }
-        nodes[nid].removed = true;
+        tree.nodes[nid].set_removed();
     }
 
-    let mut tree = StorageTree {
-        root_path: root_slash,
-        nodes,
-        ext_stats: Vec::new(),
-        top_files: Vec::new(),
-        scan_duration: Duration::ZERO,
-        scan_source: ScanSource::NtfsMft,
-    };
     tree.finalize();
     tree.scan_duration = started.elapsed();
     Ok(tree)

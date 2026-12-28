@@ -141,8 +141,8 @@ impl StorageTabController {
         let mut cur = Some(self.state.treemap_root);
         while let Some(nid) = cur {
             if let Some(n) = tree.nodes.get(nid) {
-                chain.push((nid, n.name.clone()));
-                cur = n.parent;
+                chain.push((nid, tree.node_name(nid).to_owned()));
+                cur = n.parent_id();
             } else {
                 break;
             }
@@ -216,15 +216,15 @@ impl StorageTabController {
                     .zip(self.state.selected_node)
                     .and_then(|(tree, sel)| {
                         let node = tree.nodes.get(sel)?;
-                        if node.removed {
+                        if node.is_removed() {
                             None
                         } else {
                             Some((
                                 sel,
-                                node.name.clone(),
+                                tree.node_name(sel).to_owned(),
                                 tree.full_path(sel),
                                 node.size,
-                                node.is_dir,
+                                node.is_dir(),
                             ))
                         }
                     });

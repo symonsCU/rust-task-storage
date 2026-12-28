@@ -103,11 +103,11 @@ pub fn find_duplicates(
 
     // Stage 0: Bucket by exact scanned byte size.
     let mut size_buckets: HashMap<u64, Vec<DupCandidate>> = HashMap::new();
-    for node in &tree.nodes {
-        if node.removed || node.is_dir || node.size < opts.min_bytes {
+    for (id, node) in tree.nodes.iter().enumerate() {
+        if node.is_removed() || node.is_dir() || node.size < opts.min_bytes {
             continue;
         }
-        let path = tree.full_path(node.id);
+        let path = tree.full_path(id);
         if !opts.include_system && scanner::is_critical_windows_path(&path) {
             continue;
         }
@@ -115,7 +115,7 @@ pub fn find_duplicates(
             .entry(node.size)
             .or_default()
             .push(DupCandidate {
-                node_id: node.id,
+                node_id: id,
                 path,
                 size: node.size,
                 modified_unix_secs: node.modified_unix_secs,

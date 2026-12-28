@@ -6,7 +6,6 @@ pub struct TreemapLeaf {
     pub node_id: usize,
     pub rect: Rect,
     pub color: Color32,
-    pub ext: String,
 }
 
 #[derive(Clone, Debug)]
@@ -39,32 +38,39 @@ fn layout_node(
     let Some(node) = tree.nodes.get(node_id) else {
         return;
     };
-    if node.removed || node.size == 0 {
+    if node.is_removed() || node.size == 0 {
         return;
     }
 
-    if !node.is_dir || node.children.is_empty() || depth >= 5 {
-        let (rgb, _) = if node.is_dir {
+    if !node.is_dir() || !node.has_children() || depth >= 5 {
+        let (rgb, _) = if node.is_dir() {
             ([71, 85, 105], "Folder")
         } else {
-            ext_color_and_desc(&node.ext)
+            let mut ext_buf = [0u8; 32];
+            let raw = tree.node_ext_raw(node_id);
+            let lower = if raw.len() <= ext_buf.len() {
+                for (i, b) in raw.bytes().enumerate() {
+                    ext_buf[i] = b.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&ext_buf[..raw.len()]).unwrap_or("")
+            } else {
+                raw
+            };
+            ext_color_and_desc(lower)
         };
         out.push(TreemapLeaf {
             node_id,
             rect: bounds,
             color: Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-            ext: node.ext.clone(),
         });
         return;
     }
 
-    let items: Vec<(usize, u64)> = node
-        .children
-        .iter()
-        .copied()
+    let items: Vec<(usize, u64)> = tree
+        .children(node_id)
         .filter_map(|cid| {
             let c = tree.nodes.get(cid)?;
-            if !c.removed && c.size > 0 {
+            if !c.is_removed() && c.size > 0 {
                 Some((cid, c.size))
             } else {
                 None
@@ -86,24 +92,33 @@ fn layout_node(
         let Some(c) = tree.nodes.get(cid) else {
             continue;
         };
-        if c.is_dir
-            && !c.children.is_empty()
+        if c.is_dir()
+            && c.has_children()
             && depth + 1 < 5
             && child_rect.width() >= 8.0
             && child_rect.height() >= 8.0
         {
             layout_node(tree, cid, child_rect, depth + 1, out);
         } else {
-            let (rgb, _) = if c.is_dir {
+            let (rgb, _) = if c.is_dir() {
                 ([90, 105, 130], "Folder")
             } else {
-                ext_color_and_desc(&c.ext)
+                let mut ext_buf = [0u8; 32];
+                let raw = tree.node_ext_raw(cid);
+                let lower = if raw.len() <= ext_buf.len() {
+                    for (i, b) in raw.bytes().enumerate() {
+                        ext_buf[i] = b.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&ext_buf[..raw.len()]).unwrap_or("")
+                } else {
+                    raw
+                };
+                ext_color_and_desc(lower)
             };
             out.push(TreemapLeaf {
                 node_id: cid,
                 rect: child_rect,
                 color: Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                ext: c.ext.clone(),
             });
         }
     }
@@ -263,7 +278,7 @@ pub fn render_treemap(
     let hover_pos = response.hover_pos();
 
     for leaf in leaves {
-        let dimmed = selected_ext.is_some_and(|ext| leaf.ext != ext);
+        let dimmed = selected_ext.is_some_and(|ext| !tree.node_ext_matches(leaf.node_id, ext));
         let fill = if dimmed {
             Color32::from_rgb(leaf.color.r() / 3, leaf.color.g() / 3, leaf.color.b() / 3)
         } else {
@@ -319,16 +334,17 @@ pub fn render_treemap(
     if let Some(leaf) = hovered_leaf {
         if let Some(node) = tree.nodes.get(leaf.node_id) {
             let parent_size = node
-                .parent
+                .parent_id()
                 .and_then(|p| tree.nodes.get(p))
                 .map(|p| p.size)
                 .unwrap_or(node.size)
                 .max(1);
             let pct = node.size as f64 / parent_size as f64 * 100.0;
             let full_path = tree.full_path(leaf.node_id);
+            let leaf_name = tree.node_name(leaf.node_id);
 
             response.clone().on_hover_ui(|ui| {
-                ui.label(egui::RichText::new(&node.name).strong());
+                ui.label(egui::RichText::new(leaf_name).strong());
                 ui.label(
                     egui::RichText::new(full_path.to_string_lossy().as_ref())
                         .small()
@@ -340,7 +356,7 @@ pub fn render_treemap(
                 ));
             });
 
-            if response.double_clicked() && node.is_dir {
+            if response.double_clicked() && node.is_dir() {
                 action = Some(TreemapAction::DrillDown(leaf.node_id));
             } else if response.clicked() || response.secondary_clicked() {
                 action = Some(TreemapAction::Select(leaf.node_id));
@@ -350,11 +366,12 @@ pub fn render_treemap(
 
     if let Some(sel) = selected_node {
         if let Some(node) = tree.nodes.get(sel) {
-            if !node.removed {
+            if !node.is_removed() {
+                let sel_name = tree.node_name(sel);
                 response.context_menu(|ui| {
-                    ui.label(egui::RichText::new(&node.name).strong());
+                    ui.label(egui::RichText::new(sel_name).strong());
                     ui.separator();
-                    if node.is_dir && ui.button("Drill Down in Treemap").clicked() {
+                    if node.is_dir() && ui.button("Drill Down in Treemap").clicked() {
                         action = Some(TreemapAction::DrillDown(sel));
                         ui.close();
                     }

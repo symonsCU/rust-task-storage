@@ -180,7 +180,8 @@ impl StorageTabController {
                     Ok(msg) => {
                         if tree_gen == self.tree_gen {
                             if let Some(tree) = &mut self.state.tree {
-                                if let Some(parent) = tree.nodes.get(node_id).and_then(|n| n.parent)
+                                if let Some(parent) =
+                                    tree.nodes.get(node_id).and_then(|n| n.parent_id())
                                 {
                                     tree.remove_node(node_id);
                                     self.state.selected_node = Some(parent);
@@ -322,24 +323,28 @@ impl StorageTabController {
         let query = self.state.search_query.trim().to_ascii_lowercase();
         if query.is_empty() {
             let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            let mut children_buf: Vec<usize> = Vec::new();
             while let Some((nid, depth)) = stack.pop() {
                 let Some(node) = tree.nodes.get(nid) else {
                     continue;
                 };
-                if node.removed {
+                if node.is_removed() {
                     continue;
                 }
                 self.visible_rows.push((nid, depth));
-                if node.is_dir && self.state.expanded.contains(&nid) {
-                    for &cid in node.children.iter().rev() {
+                if node.is_dir() && self.state.expanded.contains(&nid) {
+                    children_buf.clear();
+                    children_buf.extend(tree.children(nid));
+                    for &cid in children_buf.iter().rev() {
                         stack.push((cid, depth + 1));
                     }
                 }
             }
         } else {
-            for node in &tree.nodes {
-                if !node.removed && node.name.to_ascii_lowercase().contains(&query) {
-                    self.visible_rows.push((node.id, 0));
+            for id in 0..tree.nodes.len() {
+                let node = &tree.nodes[id];
+                if !node.is_removed() && tree.node_name(id).to_ascii_lowercase().contains(&query) {
+                    self.visible_rows.push((id, 0));
                     if self.visible_rows.len() >= 2000 {
                         break;
                     }
