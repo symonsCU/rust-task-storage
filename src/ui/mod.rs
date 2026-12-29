@@ -61,7 +61,7 @@ impl PerfMonApp {
             active_tab: AppTab::Performance,
             state: AppState::default(),
             storage: storage::StorageTabController::new(),
-            icon_cache: process_icons::ProcessIconCache::default(),
+            icon_cache: process_icons::ProcessIconCache::new(&cc.egui_ctx),
             sampler,
             hwnd,
             search_focus_requested: false,
@@ -498,7 +498,7 @@ impl eframe::App for PerfMonApp {
                     ui.add_space(6.0);
                 }
 
-                self.icon_cache.begin_frame();
+                self.icon_cache.begin_frame(&ctx);
                 if let Some(vital) = cards::render_vital_cards(ui, &self.state) {
                     cards::apply_vital_click(&mut self.state, vital);
                 }
