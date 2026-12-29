@@ -12,15 +12,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
 
 use crate::model::{
     ActionOutcome, ActionToast, AppState, CulpritFilter, GroupMode, ProcessEntry, ProcessGroup,
     ProcessKey, PulseSeverity, SamplerCmd, TelemetrySnapshot, ViewMode,
 };
+use crate::platform::win_util::apply_win11_dwm_chrome;
 use crate::telemetry::{start_sampler, SamplerHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -551,29 +548,6 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
         }
     }
     0
-}
-
-fn apply_win11_dwm_chrome(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    let dark: i32 = 1;
-    let round: i32 = DWMWCP_ROUND;
-    // SAFETY: `hwnd` is non-zero; `dark` and `round` are valid `i32` values matching `size_of::<i32>()`.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd as windows_sys::Win32::Foundation::HWND,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&dark as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd as windows_sys::Win32::Foundation::HWND,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&round as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
 }
 
 fn configure_fonts_and_style(ctx: &egui::Context) {
