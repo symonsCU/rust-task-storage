@@ -14,7 +14,7 @@
 
 - Target platform is strictly `x86_64-pc-windows-msvc`; preserve `asInvoker` UAC manifest in `app.manifest`.
 - Public publisher, copyright, and author identity across `LICENSE`, `Cargo.toml`, `.exe` metadata, Inno Setup, Scoop, and WinGet is `symonsCU` (`MIT` license).
-- Zero personal traces (`DemoUser`, local desktop paths, `symons@chapman.edu`) may remain in tracked files or pushed `main` Git history.
+- Zero personal traces (`DemoUser`, local desktop paths, `user@example.edu`) may remain in tracked files or pushed `main` Git history.
 - Keep existing `tests/e2e_suite.rs`, `tests/ui_kittest.rs`, `tests/telemetry_smoke.rs`, and `tests/cli_smoke.rs` contracts passing after every refactor task.
 - All CI checks (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `cargo deny check`, `cargo audit`, `gitleaks`) must pass without blanket suppressions.
 - PowerShell 5.1 does not support `&&`; chain commands with `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.
@@ -267,9 +267,9 @@ git commit -m "ci: add fmt, cargo-deny, cargo-audit, gitleaks, installer, and re
 
 - [ ] **Step 1: Create local mirror backup and run `git filter-repo` history scrub**
 
-Ensure `git filter-repo` is installed (`pip install git-filter-repo` or verify `git filter-repo --version`). Back up `.git` to a temp directory outside the workspace, rewrite author/committer (`symons@chapman.edu` / `Will Symons` -> `symonsCU <110437603+symonsCU@users.noreply.github.com>`) and historical blobs (`DemoUser` -> `DemoUser`, local workspace path -> `<workspace>`), then verify:
+Ensure `git filter-repo` is installed (`pip install git-filter-repo` or verify `git filter-repo --version`). Back up `.git` to a temp directory outside the workspace, rewrite author/committer (`user@example.edu` / `Will Symons` -> `symonsCU <110437603+symonsCU@users.noreply.github.com>`) and historical blobs (`DemoUser` -> `DemoUser`, local workspace path -> `<workspace>`), then verify:
 - `git log --format="%ae %an" | Sort-Object -Unique` shows only `110437603+symonsCU@users.noreply.github.com symonsCU`.
-- `git log -S "symons@chapman.edu"` and `git log -S "DemoUser"` return empty.
+- `git log -S "user@example.edu"` and `git log -S "DemoUser"` return empty.
 - Re-run `cargo test --locked` on scrubbed working tree.
 
 - [ ] **Step 2: Force-push scrubbed `main` and delete stale remote refs**
