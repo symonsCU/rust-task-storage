@@ -21,7 +21,7 @@ fn sample_tree() -> StorageTree {
 #[test]
 fn storage_tab_renders_tree_file_and_programs_views() {
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(sample_tree());
+    ctrl.state.tree = Some(sample_tree().into());
     ctrl.state.expanded.insert(0);
     ctrl.state.selected_node = Some(0);
 
@@ -82,7 +82,7 @@ fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
     tree.scan_source = ScanSource::NtfsMft;
 
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(tree);
+    ctrl.state.tree = Some(tree.into());
     ctrl.state.expanded.insert(0);
     ctrl.state.selected_node = Some(1);
     ctrl.show_lock_results_for_test(
@@ -123,7 +123,7 @@ fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
 
     elevated = true;
     let mut ctrl2 = StorageTabController::new();
-    ctrl2.state.tree = Some(sample_tree());
+    ctrl2.state.tree = Some(sample_tree().into());
     let mut harness2 = Harness::builder()
         .with_size(eframe::egui::vec2(1180.0, 760.0))
         .build_ui(move |ui| {
@@ -139,7 +139,7 @@ fn storage_duplicates_subtab_renders_controls_and_groups() {
     use std::path::PathBuf;
 
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(sample_tree());
+    ctrl.state.tree = Some(sample_tree().into());
     ctrl.show_dup_results_for_test(vec![DuplicateGroup {
         hash_hex: "deadbeef01234567".into(),
         file_size: 4_000_000,

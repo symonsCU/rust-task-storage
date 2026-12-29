@@ -684,7 +684,8 @@ pub struct StorageState {
     pub drives: Vec<DriveInfo>,
     pub selected_path: String,
     pub sub_view: StorageSubView,
-    pub tree: Option<StorageTree>,
+    /// Shared with the duplicate scan while it lists candidate files.
+    pub tree: Option<Arc<StorageTree>>,
     pub expanded: HashSet<usize>,
     pub selected_node: Option<usize>,
     pub treemap_root: usize,

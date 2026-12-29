@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -121,7 +122,7 @@ impl StorageTabController {
                     self.state.selected_node = tree.root_id();
                     self.state.treemap_root = 0;
                     self.state.selected_ext = None;
-                    self.state.tree = Some(tree);
+                    self.state.tree = Some(Arc::new(tree));
                     self.tree_gen = self.tree_gen.wrapping_add(1);
                     self.rows_dirty = true;
                 }
@@ -159,7 +160,13 @@ impl StorageTabController {
             }
         }
 
-        while let Ok(ev) = self.worker_rx.try_recv() {
+        // A finished delete edits the tree. While a starting duplicate scan still reads it, leave
+        // the events in the channel instead of copying the whole tree. The scan lets go before it
+        // touches the disk, which takes a fraction of a second even for a million files.
+        while !self.tree_is_shared() {
+            let Ok(ev) = self.worker_rx.try_recv() else {
+                break;
+            };
             match ev {
                 StorageWorkerEvent::DrivesLoaded(drives) => {
                     if !drives.is_empty()
@@ -183,7 +190,7 @@ impl StorageTabController {
                                 if let Some(parent) =
                                     tree.nodes.get(node_id).and_then(|n| n.parent_id())
                                 {
-                                    tree.remove_node(node_id);
+                                    Arc::make_mut(tree).remove_node(node_id);
                                     self.state.selected_node = Some(parent);
                                     self.tree_gen = self.tree_gen.wrapping_add(1);
                                     self.rows_dirty = true;
@@ -218,6 +225,7 @@ impl StorageTabController {
                 } => {
                     if tree_gen == self.tree_gen && !recycled_node_ids.is_empty() {
                         if let Some(tree) = &mut self.state.tree {
+                            let tree = Arc::make_mut(tree);
                             for &nid in &recycled_node_ids {
                                 tree.remove_node(nid);
                             }
@@ -248,6 +256,10 @@ impl StorageTabController {
             }
         }
 
+        if self.tree_is_shared() {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+
         while let Ok(ev) = self.dup_rx.try_recv() {
             match ev {
                 DupEvent::Progress(p) => {
@@ -273,6 +285,15 @@ impl StorageTabController {
                 }
             }
         }
+    }
+
+    /// Only this thread creates new references, so once this is false it stays false until the
+    /// next duplicate scan starts, and `Arc::make_mut` edits in place.
+    fn tree_is_shared(&self) -> bool {
+        self.state
+            .tree
+            .as_ref()
+            .is_some_and(|tree| Arc::strong_count(tree) > 1)
     }
 
     fn refresh_drives_async(&mut self, ctx: &egui::Context) {
@@ -464,5 +485,55 @@ impl StorageTabController {
 impl Default for StorageTabController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::model::StorageTree;
+
+    #[test]
+    fn delete_during_duplicate_scan_start_waits_and_never_copies_the_tree() {
+        let mut tree = StorageTree {
+            root_path: r"C:\Sample".into(),
+            ..Default::default()
+        };
+        let root = tree.push_node(None, r"C:\Sample", true, 0, 0);
+        let first = tree.push_node(Some(root), "a.bin", false, 10, 0);
+        let second = tree.push_node(Some(root), "b.bin", false, 20, 0);
+        tree.finalize();
+
+        let ctx = egui::Context::default();
+        let mut ctrl = StorageTabController::new();
+        ctrl.state.tree = Some(Arc::new(tree));
+        let original = Arc::as_ptr(ctrl.state.tree.as_ref().unwrap());
+        let gen = ctrl.tree_gen;
+        let deleted = |node_id| StorageWorkerEvent::DeleteCompleted {
+            tree_gen: gen,
+            node_id,
+            permanent: true,
+            result: Ok("Deleted.".into()),
+        };
+
+        // Stands in for the worker's reference while it lists candidates.
+        let worker_ref = Arc::clone(ctrl.state.tree.as_ref().unwrap());
+        ctrl.worker_tx.send(deleted(first)).unwrap();
+        ctrl.poll_events(&ctx);
+        assert_eq!(ctrl.tree_gen, gen);
+        assert!(!ctrl.state.tree.as_ref().unwrap().nodes[first].is_removed());
+
+        drop(worker_ref);
+        ctrl.poll_events(&ctx);
+        let tree = ctrl.state.tree.as_ref().unwrap();
+        assert!(tree.nodes[first].is_removed());
+        assert_eq!(tree.nodes[root].size, 20);
+        assert_eq!(Arc::as_ptr(tree), original);
+        assert_eq!(ctrl.tree_gen, gen.wrapping_add(1));
+
+        // A result that carries an older generation is still ignored.
+        ctrl.worker_tx.send(deleted(second)).unwrap();
+        ctrl.poll_events(&ctx);
+        assert!(!ctrl.state.tree.as_ref().unwrap().nodes[second].is_removed());
     }
 }

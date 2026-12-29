@@ -898,7 +898,7 @@ mod tier1_feature_coverage {
         let tree = scan_dir_sync(dir.path()).expect("scan failed");
 
         let mut ctrl = StorageTabController::new();
-        ctrl.state.tree = Some(tree);
+        ctrl.state.tree = Some(tree.into());
         ctrl.state.expanded.insert(0);
         ctrl.state.selected_node = Some(0);
 
@@ -938,7 +938,7 @@ mod tier1_feature_coverage {
         let ctrl = Rc::new(RefCell::new(StorageTabController::new()));
         {
             let mut c = ctrl.borrow_mut();
-            c.state.tree = Some(tree);
+            c.state.tree = Some(tree.into());
             c.state.expanded.insert(0);
             c.state.selected_node = Some(0);
         }
@@ -1647,7 +1647,7 @@ mod tier3_pairwise {
         let ctrl = Rc::new(RefCell::new(StorageTabController::new()));
         {
             let mut c = ctrl.borrow_mut();
-            c.state.tree = Some(tree);
+            c.state.tree = Some(tree.into());
             c.state.expanded.insert(0);
             c.state.selected_node = Some(0);
         }
@@ -1726,7 +1726,7 @@ mod tier4_scenarios {
         let ctrl = Rc::new(RefCell::new(StorageTabController::new()));
         {
             let mut c = ctrl.borrow_mut();
-            c.state.tree = Some(tree);
+            c.state.tree = Some(tree.into());
             c.state.expanded.insert(0);
             c.state.selected_node = Some(0);
         }
@@ -1746,7 +1746,7 @@ mod tier4_scenarios {
         assert!(!zip_path.exists());
         {
             let mut c = ctrl.borrow_mut();
-            let t = c.state.tree.as_mut().unwrap();
+            let t = std::sync::Arc::make_mut(c.state.tree.as_mut().unwrap());
             t.remove_node(zip_id);
             assert_eq!(t.nodes[0].size, 8192 + 2048);
             assert_eq!(t.nodes[0].files, 2);
