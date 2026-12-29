@@ -117,6 +117,25 @@ pub fn find_duplicates(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<DupEvent>>,
 ) -> Result<Vec<DuplicateGroup>, String> {
+    let collisions = collect_size_collisions(tree, opts, cancel)?;
+    hash_candidates(drop_critical(collisions, cancel)?, cancel, progress_tx)
+}
+
+/// Files that share a size with another file, copied out of the tree.
+struct SizeCollisions {
+    /// One bucket per size. Each file comes with its parent's node ID.
+    buckets: Vec<Vec<(DupCandidate, Option<usize>)>>,
+    /// Paths of those parents. `None` if system folders are included, as nothing is filtered then.
+    parent_paths: Option<HashMap<usize, PathBuf>>,
+}
+
+/// The only step that reads the tree. It works in memory alone, so a caller that shares the tree
+/// can release it quickly.
+fn collect_size_collisions(
+    tree: &StorageTree,
+    opts: DupOptions,
+    cancel: &AtomicBool,
+) -> Result<SizeCollisions, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -130,73 +149,104 @@ pub fn find_duplicates(
         size_buckets.entry(node.size).or_default().push(id as u32);
     }
 
-    // Stage 1+2: Resolve paths only for size collisions (memoizing parent dir criticality),
-    // then run file identity + partial/full <=8KB fingerprinting in parallel across workers.
-    type DupDigestMap = HashMap<(u64, [u8; 32]), Vec<DupFile>>;
-    let mut direct_results: DupDigestMap = HashMap::new();
-    let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<DupCandidate>> = HashMap::new();
-    let mut probe_list: Vec<DupCandidate> = Vec::new();
-    // Memoizes directory criticality (None = parent is a drive root or "Users", check child directly).
-    let mut dir_crit_cache: HashMap<usize, Option<bool>> = HashMap::new();
-
-    for (expected_size, ids) in size_buckets {
+    // Stage 1a: Resolve paths only for size collisions.
+    let mut buckets = Vec::new();
+    let mut parent_paths = (!opts.include_system).then(HashMap::new);
+    for (size, ids) in size_buckets {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         if ids.len() < 2 {
             continue;
         }
-        let before = probe_list.len();
+        let mut bucket = Vec::with_capacity(ids.len());
         for id in ids {
-            let nid = id as usize;
-            let path = tree.full_path(nid);
-            if !opts.include_system {
-                let is_crit = match tree.nodes[nid].parent_id() {
-                    Some(pid) => {
-                        let cached = *dir_crit_cache.entry(pid).or_insert_with(|| {
-                            let p_path = tree.full_path(pid);
-                            let p_str = p_path.to_string_lossy();
-                            let trimmed = p_str.trim().trim_end_matches(['\\', '/']);
-                            let dos = trimmed
-                                .strip_prefix(r"\\?\")
-                                .or_else(|| trimmed.strip_prefix(r"\\.\"))
-                                .unwrap_or(trimmed);
-                            let is_drive_root = dos.len() == 2
-                                && dos.as_bytes()[0].is_ascii_alphabetic()
-                                && dos.as_bytes()[1] == b':';
-                            let last_seg = dos
-                                .rsplit(['\\', '/'])
-                                .next()
-                                .unwrap_or("")
-                                .trim_end_matches(['.', ' ']);
-                            if is_drive_root || last_seg.eq_ignore_ascii_case("users") {
-                                None
-                            } else {
-                                Some(scanner::is_critical_windows_path(&p_path))
-                            }
-                        });
-                        match cached {
-                            Some(b) => b,
-                            None => scanner::is_critical_windows_path(&path),
+            let node_id = id as usize;
+            let node = &tree.nodes[node_id];
+            let parent_id = node.parent_id();
+            if let (Some(paths), Some(pid)) = (&mut parent_paths, parent_id) {
+                paths.entry(pid).or_insert_with(|| tree.full_path(pid));
+            }
+            let candidate = DupCandidate {
+                node_id,
+                path: tree.full_path(node_id),
+                size,
+                modified_unix_secs: node.modified_unix_secs,
+            };
+            bucket.push((candidate, parent_id));
+        }
+        buckets.push(bucket);
+    }
+    Ok(SizeCollisions {
+        buckets,
+        parent_paths,
+    })
+}
+
+/// Stage 1b: Removes files in critical Windows folders (memoizing parent dir criticality), then
+/// sizes left with a single file. The criticality check resolves paths on disk.
+fn drop_critical(
+    collisions: SizeCollisions,
+    cancel: &AtomicBool,
+) -> Result<Vec<DupCandidate>, String> {
+    let mut probe_list: Vec<DupCandidate> = Vec::new();
+    // None = parent is a drive root or "Users", check child directly.
+    let mut dir_crit_cache: HashMap<usize, Option<bool>> = HashMap::new();
+
+    for bucket in collisions.buckets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        let before = probe_list.len();
+        for (candidate, parent_id) in bucket {
+            if let Some(parent_paths) = &collisions.parent_paths {
+                let parent = parent_id.and_then(|pid| Some((pid, parent_paths.get(&pid)?)));
+                let dir_is_crit = parent.and_then(|(pid, p_path)| {
+                    *dir_crit_cache.entry(pid).or_insert_with(|| {
+                        let p_str = p_path.to_string_lossy();
+                        let trimmed = p_str.trim().trim_end_matches(['\\', '/']);
+                        let dos = trimmed
+                            .strip_prefix(r"\\?\")
+                            .or_else(|| trimmed.strip_prefix(r"\\.\"))
+                            .unwrap_or(trimmed);
+                        let is_drive_root = dos.len() == 2
+                            && dos.as_bytes()[0].is_ascii_alphabetic()
+                            && dos.as_bytes()[1] == b':';
+                        let last_seg = dos
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(['.', ' ']);
+                        if is_drive_root || last_seg.eq_ignore_ascii_case("users") {
+                            None
+                        } else {
+                            Some(scanner::is_critical_windows_path(p_path))
                         }
-                    }
-                    None => scanner::is_critical_windows_path(&path),
-                };
-                if is_crit {
+                    })
+                });
+                if dir_is_crit.unwrap_or_else(|| scanner::is_critical_windows_path(&candidate.path))
+                {
                     continue;
                 }
             }
-            probe_list.push(DupCandidate {
-                node_id: nid,
-                path,
-                size: expected_size,
-                modified_unix_secs: tree.nodes[nid].modified_unix_secs,
-            });
+            probe_list.push(candidate);
         }
         if probe_list.len() - before < 2 {
             probe_list.truncate(before);
         }
     }
+    Ok(probe_list)
+}
+
+fn hash_candidates(
+    probe_list: Vec<DupCandidate>,
+    cancel: &AtomicBool,
+    progress_tx: Option<&Sender<DupEvent>>,
+) -> Result<Vec<DuplicateGroup>, String> {
+    // Stage 2: File identity + partial/full <=8KB fingerprinting in parallel across workers.
+    type DupDigestMap = HashMap<(u64, [u8; 32]), Vec<DupFile>>;
+    let mut direct_results: DupDigestMap = HashMap::new();
+    let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<DupCandidate>> = HashMap::new();
 
     if !probe_list.is_empty() {
         let total_probes = probe_list.len();
@@ -375,7 +425,7 @@ pub fn find_duplicates(
 }
 
 pub fn spawn_find_duplicates(
-    tree: StorageTree,
+    tree: Arc<StorageTree>,
     opts: DupOptions,
     tx: Sender<DupEvent>,
     cancel: Arc<AtomicBool>,
@@ -384,7 +434,13 @@ pub fn spawn_find_duplicates(
     std::thread::Builder::new()
         .name("storage-dup-scan".into())
         .spawn(move || {
-            let res = find_duplicates(&tree, opts, &cancel, Some(&tx));
+            let collisions = collect_size_collisions(&tree, opts, &cancel);
+            // Release the tree before any disk access, so that the UI can apply a delete to it
+            // in place.
+            drop(tree);
+            let res = collisions
+                .and_then(|c| drop_critical(c, &cancel))
+                .and_then(|c| hash_candidates(c, &cancel, Some(&tx)));
             match res {
                 Ok(groups) => {
                     let _ = tx.send(DupEvent::Completed(groups));

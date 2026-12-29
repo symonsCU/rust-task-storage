@@ -1,7 +1,72 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
-use crate::model::{AppState, RingBuffer};
-use crate::ui::theme;
+use crate::model::{AppState, CulpritFilter, RingBuffer, SortColumn, ViewMode};
+use crate::ui::{table, theme};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VitalKind {
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
+    UiNet,
+}
+
+fn active_vital_from_state(state: &AppState) -> Option<VitalKind> {
+    if state.view_mode != ViewMode::AllProcesses {
+        return None;
+    }
+    if state.filter == CulpritFilter::Hung {
+        return Some(VitalKind::UiNet);
+    }
+    if state.filter != CulpritFilter::All {
+        return None;
+    }
+    match state.sort_col {
+        SortColumn::Cpu => Some(VitalKind::Cpu),
+        SortColumn::Ram => Some(VitalKind::Memory),
+        SortColumn::Disk => Some(VitalKind::Disk),
+        SortColumn::Gpu => Some(VitalKind::Gpu),
+        _ => None,
+    }
+}
+
+/// Sorts or filters the process table by the clicked card. Clicking the card that is
+/// already selected returns to the default view.
+pub fn apply_vital_click(state: &mut AppState, vital: VitalKind) {
+    let target = match vital {
+        VitalKind::Cpu => (CulpritFilter::All, SortColumn::Cpu),
+        VitalKind::Memory => (CulpritFilter::All, SortColumn::Ram),
+        VitalKind::Disk => (CulpritFilter::All, SortColumn::Disk),
+        VitalKind::Gpu => (CulpritFilter::All, SortColumn::Gpu),
+        VitalKind::UiNet => (
+            if state.vitals.hung_window_count > 0 {
+                CulpritFilter::Hung
+            } else {
+                CulpritFilter::All
+            },
+            SortColumn::Score,
+        ),
+    };
+    let already_selected = state.view_mode == ViewMode::AllProcesses
+        && state.filter == target.0
+        && state.sort_col == target.1
+        && state.sort_desc;
+    if already_selected {
+        state.view_mode = ViewMode::Culprits;
+        state.filter = CulpritFilter::All;
+        state.sort_col = SortColumn::Score;
+        state.sort_desc = true;
+    } else {
+        state.view_mode = ViewMode::AllProcesses;
+        state.filter = target.0;
+        state.sort_col = target.1;
+        state.sort_desc = true;
+    }
+    table::rebuild_display_order(state);
+}
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -45,8 +110,10 @@ fn history_stats(history: &RingBuffer<f32, 60>) -> (f32, f32) {
     (avg, peak)
 }
 
-pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
+pub fn render_vital_cards(ui: &mut Ui, state: &AppState) -> Option<VitalKind> {
     let v = &state.vitals;
+    let active = active_vital_from_state(state);
+    let mut clicked: Option<VitalKind> = None;
 
     // Single continuous architectural strip (0px corners, top/bottom hairlines, vertical dividers)
     let strip = egui::Frame::NONE
@@ -65,7 +132,7 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                         (theme::TEXT_PRIMARY, theme::SERIES_NEUTRAL)
                     };
                 let (cpu_avg, cpu_peak) = history_stats(&v.cpu_history);
-                render_cell(
+                if render_cell(
                     &mut cols[0],
                     "CPU",
                     &format!("{:.1}%", v.cpu_pct),
@@ -85,8 +152,11 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     &format!("avg {cpu_avg:.0}%"),
                     &format!("peak {cpu_peak:.0}%"),
                     true,
-                    "Total CPU across all processor groups. DPC/IRQ > 10% indicates driver or interrupt stalls.",
-                );
+                    active == Some(VitalKind::Cpu),
+                    "Click to sort processes by CPU.\nTotal CPU across all processor groups. DPC/IRQ > 10% indicates driver or interrupt stalls.",
+                ) {
+                    clicked = Some(VitalKind::Cpu);
+                }
 
                 // Cell 2: Memory & Commit
                 let mem_max = v.phys_used_pct.max(v.commit_pct);
@@ -102,7 +172,7 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     .pages_per_sec
                     .map(|p| format!("{p:.0} pg/s"))
                     .unwrap_or_else(|| "pg/s N/A".to_owned());
-                render_cell(
+                if render_cell(
                     &mut cols[1],
                     "MEMORY",
                     &format!("{:.0}%", v.phys_used_pct),
@@ -120,8 +190,11 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     &format!("avg {mem_avg:.0}%"),
                     &format!("peak {mem_peak:.0}%"),
                     true,
-                    "Physical RAM in use, Windows Commit Charge (virtual memory backing), and hard paging rate.",
-                );
+                    active == Some(VitalKind::Memory),
+                    "Click to sort processes by Memory.\nPhysical RAM in use, Windows Commit Charge (virtual memory backing), and hard paging rate.",
+                ) {
+                    clicked = Some(VitalKind::Memory);
+                }
 
                 // Cell 3: Disk Latency & I/O
                 let disk_active = v.disk_active_pct.unwrap_or(0.0);
@@ -157,7 +230,7 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                         .map(format_bps)
                         .unwrap_or_else(|| "--".to_owned())
                 );
-                render_cell(
+                if render_cell(
                     &mut cols[2],
                     "DISK",
                     &disk_headline,
@@ -171,8 +244,11 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     &format!("avg {disk_avg:.0}%"),
                     &format!("peak {disk_peak:.0}%"),
                     true,
-                    "PDH PhysicalDisk(_Total) averaged across physical drives. High latency (>20 ms) or queue (>2) causes UI freezes.",
-                );
+                    active == Some(VitalKind::Disk),
+                    "Click to sort processes by Disk I/O.\nPDH PhysicalDisk(_Total) averaged across physical drives. High latency (>20 ms) or queue (>2) causes UI freezes.",
+                ) {
+                    clicked = Some(VitalKind::Disk);
+                }
 
                 // Cell 4: GPU & VRAM
                 let gpu_pct = v.gpu_pct.unwrap_or(0.0);
@@ -204,7 +280,7 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                         .map(|n| format!("{n} ({:.1}%)", v.top_gpu_pct))
                         .unwrap_or_else(|| "Idle".to_owned())
                 );
-                render_cell(
+                if render_cell(
                     &mut cols[3],
                     "GPU",
                     &gpu_headline,
@@ -218,8 +294,11 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     &format!("avg {gpu_avg:.0}%"),
                     &format!("peak {gpu_peak:.0}%"),
                     true,
-                    "PDH GPU Engine max utilization across 3D/Copy/Compute/Video engines + Dedicated & Shared GPU memory.",
-                );
+                    active == Some(VitalKind::Gpu),
+                    "Click to sort processes by GPU.\nPDH GPU Engine max utilization across 3D/Copy/Compute/Video engines + Dedicated & Shared GPU memory.",
+                ) {
+                    clicked = Some(VitalKind::Gpu);
+                }
 
                 // Cell 5: Responsiveness & Physical Network
                 let (hung_val_color, net_fill_color) = if v.hung_window_count > 0 {
@@ -232,7 +311,7 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                 let net_now = (rx_mbps + tx_mbps) as f32;
                 let (net_avg, net_peak) = history_stats(&v.net_history);
                 let net_max = net_peak.max(net_now).max(10.0);
-                render_cell(
+                if render_cell(
                     &mut cols[4],
                     "UI & NET",
                     &format!("{} hung", v.hung_window_count),
@@ -250,8 +329,11 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
                     &format!("avg {net_avg:.1} Mb"),
                     &format!("peak {net_peak:.1} Mb"),
                     false,
-                    "Visible window responsiveness (excluding DWM Ghost windows) and physical hardware NIC throughput (excludes virtual/VPN adapters).",
-                );
+                    active == Some(VitalKind::UiNet),
+                    "Click to filter hung windows (or show all if none are hung).\nVisible window responsiveness (excluding DWM Ghost windows) and physical hardware NIC throughput.",
+                ) {
+                    clicked = Some(VitalKind::UiNet);
+                }
             });
         })
         .response;
@@ -259,9 +341,12 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) {
     // Paint clean top & bottom single-pixel hairlines across the whole strip.
     let r = strip.rect;
     let stroke = Stroke::new(1.0, theme::BORDER_HAIRLINE);
-    ui.painter().line_segment([r.left_top(), r.right_top()], stroke);
+    ui.painter()
+        .line_segment([r.left_top(), r.right_top()], stroke);
     ui.painter()
         .line_segment([r.left_bottom(), r.right_bottom()], stroke);
+
+    clicked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,16 +364,32 @@ fn render_cell(
     left_caption: &str,
     right_caption: &str,
     right_divider: bool,
+    is_active: bool,
     tooltip: &str,
-) {
-    let resp = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
+) -> bool {
+    let cell_rect = ui.available_rect_before_wrap();
+    let hovered = ui.rect_contains_pointer(cell_rect);
+    let bg = if is_active {
+        theme::BG_ELEVATED
+    } else if hovered {
+        Color32::from_rgb(25, 28, 32)
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let inner = egui::Frame::NONE
+        .fill(bg)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_min_height(92.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(10.5).color(theme::TEXT_MUTED));
+                let title_color = if is_active {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                };
+                ui.label(RichText::new(title).size(10.5).color(title_color));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(big_val)
@@ -330,15 +431,29 @@ fn render_cell(
         })
         .response;
 
+    let r = inner.rect;
+    if is_active {
+        let bar_color = if val_color == theme::TEXT_PRIMARY {
+            theme::TEXT_PRIMARY
+        } else {
+            val_color
+        };
+        ui.painter()
+            .line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, bar_color));
+    }
+
     if right_divider {
-        let r = resp.rect;
         ui.painter().line_segment(
             [r.right_top(), r.right_bottom()],
             Stroke::new(1.0, theme::BORDER_HAIRLINE),
         );
     }
 
-    resp.on_hover_text(tooltip);
+    let interact = ui.interact(r, ui.scope_id().with(("vital_cell", title)), Sense::click());
+    let resp = interact
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    resp.clicked()
 }
 
 /// Sharp 0px horizontal usage meter with a 1px vertical peak-hold tick.
@@ -368,7 +483,10 @@ fn draw_meter_bar(ui: &mut Ui, current: f32, peak: f32, max_val: f32, fill_color
     if peak_norm > 0.01 {
         let px = rect.left() + rect.width() * peak_norm;
         painter.line_segment(
-            [Pos2::new(px, rect.top() - 2.0), Pos2::new(px, rect.bottom() + 2.0)],
+            [
+                Pos2::new(px, rect.top() - 2.0),
+                Pos2::new(px, rect.bottom() + 2.0),
+            ],
             Stroke::new(1.5, theme::TEXT_PRIMARY),
         );
     }

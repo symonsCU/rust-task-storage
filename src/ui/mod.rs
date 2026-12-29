@@ -12,15 +12,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
 
 use crate::model::{
     ActionOutcome, ActionToast, AppState, CulpritFilter, GroupMode, ProcessEntry, ProcessGroup,
     ProcessKey, PulseSeverity, SamplerCmd, TelemetrySnapshot, ViewMode,
 };
+use crate::platform::win_util::apply_win11_dwm_chrome;
 use crate::telemetry::{start_sampler, SamplerHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,7 +61,7 @@ impl PerfMonApp {
             active_tab: AppTab::Performance,
             state: AppState::default(),
             storage: storage::StorageTabController::new(),
-            icon_cache: process_icons::ProcessIconCache::default(),
+            icon_cache: process_icons::ProcessIconCache::new(&cc.egui_ctx),
             sampler,
             hwnd,
             search_focus_requested: false,
@@ -480,8 +477,7 @@ impl eframe::App for PerfMonApp {
                     let resp = theme::notice_frame(stripe).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&toast.message).color(theme::TEXT_PRIMARY));
-                            if toast.show_admin_btn
-                                && ui.small_button("Restart as Admin").clicked()
+                            if toast.show_admin_btn && ui.small_button("Restart as Admin").clicked()
                             {
                                 let _ = self
                                     .sampler
@@ -502,8 +498,10 @@ impl eframe::App for PerfMonApp {
                     ui.add_space(6.0);
                 }
 
-                self.icon_cache.begin_frame();
-                cards::render_vital_cards(ui, &self.state);
+                self.icon_cache.begin_frame(&ctx);
+                if let Some(vital) = cards::render_vital_cards(ui, &self.state) {
+                    cards::apply_vital_click(&mut self.state, vital);
+                }
                 ui.add_space(8.0);
                 table::render_process_table(
                     ui,
@@ -552,73 +550,62 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     0
 }
 
-fn apply_win11_dwm_chrome(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    let dark: i32 = 1;
-    let round: i32 = DWMWCP_ROUND;
-    // SAFETY: `hwnd` is non-zero; `dark` and `round` are valid `i32` values matching `size_of::<i32>()`.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd as windows_sys::Win32::Foundation::HWND,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&dark as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd as windows_sys::Win32::Foundation::HWND,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&round as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
 fn configure_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // Cross-platform system font fallback order (Windows, macOS, Linux).
-    let sans_candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    ];
-    for path in sans_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+    // Bundle Roboto Mono (OFL) directly so typography is identical across Windows, macOS, and Linux.
+    // It covers Latin only, so everything else comes from the fallback fonts added behind it.
+    fonts.font_data.insert(
+        "roboto_mono".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/RobotoMono-Regular.ttf"
+        ))),
+    );
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.insert(0, "roboto_mono".to_owned());
+        // egui's proportional fallbacks have no arrows; its bundled Hack font does.
+        fam.push("Hack".to_owned());
+        // Last resort for file names in scripts no bundled font has (Hebrew, Arabic).
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
             fonts.font_data.insert(
                 "sys_sans".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
             );
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                fam.insert(0, "sys_sans".to_owned());
-            }
-            break;
+            fam.push("sys_sans".to_owned());
         }
     }
-
-    let mono_candidates = [
-        r"C:\Windows\Fonts\consola.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "sys_mono".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                fam.insert(0, "sys_mono".to_owned());
-            }
-            break;
-        }
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        fam.insert(0, "roboto_mono".to_owned());
     }
 
     ctx.set_fonts(fonts);
     theme::apply_theme(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_fonts_cover_ui_symbols_and_non_latin_names() {
+        let ctx = egui::Context::default();
+        configure_fonts_and_style(&ctx);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+
+        let prop = egui::FontId::proportional(13.0);
+        let mono = egui::FontId::monospace(13.0);
+        for text in ["↑↓", "•·—", "łőș", "Ελλάδα", "Журнал", "Việt", "Հայ", "ქარ"]
+        {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&prop, text)), "prop: {text}");
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&mono, text)), "mono: {text}");
+        }
+        // These come from Segoe UI, which only exists on Windows.
+        if std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf").exists() {
+            for text in ["שלום", "مرحبا"] {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&prop, text)), "prop: {text}");
+            }
+        }
+    }
 }

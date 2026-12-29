@@ -1,6 +1,8 @@
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
+use rust_task_storage::model::{AppState, CulpritFilter, SortColumn, ViewMode};
 use rust_task_storage::storage::model::StorageTree;
+use rust_task_storage::ui::cards;
 use rust_task_storage::ui::storage::StorageTabController;
 
 fn sample_tree() -> StorageTree {
@@ -19,7 +21,7 @@ fn sample_tree() -> StorageTree {
 #[test]
 fn storage_tab_renders_tree_file_and_programs_views() {
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(sample_tree());
+    ctrl.state.tree = Some(sample_tree().into());
     ctrl.state.expanded.insert(0);
     ctrl.state.selected_node = Some(0);
 
@@ -80,7 +82,7 @@ fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
     tree.scan_source = ScanSource::NtfsMft;
 
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(tree);
+    ctrl.state.tree = Some(tree.into());
     ctrl.state.expanded.insert(0);
     ctrl.state.selected_node = Some(1);
     ctrl.show_lock_results_for_test(
@@ -121,7 +123,7 @@ fn storage_breadcrumbs_mft_button_and_lock_jump_work() {
 
     elevated = true;
     let mut ctrl2 = StorageTabController::new();
-    ctrl2.state.tree = Some(sample_tree());
+    ctrl2.state.tree = Some(sample_tree().into());
     let mut harness2 = Harness::builder()
         .with_size(eframe::egui::vec2(1180.0, 760.0))
         .build_ui(move |ui| {
@@ -137,7 +139,7 @@ fn storage_duplicates_subtab_renders_controls_and_groups() {
     use std::path::PathBuf;
 
     let mut ctrl = StorageTabController::new();
-    ctrl.state.tree = Some(sample_tree());
+    ctrl.state.tree = Some(sample_tree().into());
     ctrl.show_dup_results_for_test(vec![DuplicateGroup {
         hash_hex: "deadbeef01234567".into(),
         file_size: 4_000_000,
@@ -175,4 +177,49 @@ fn storage_duplicates_subtab_renders_controls_and_groups() {
     harness.get_by_label("Recycle Extras (Keep Newest)").click();
     harness.run();
     assert!(harness.query_by_label("Confirm").is_some());
+}
+
+#[test]
+fn vital_card_click_sorts_then_second_click_restores_default_view() {
+    let view = |s: &AppState| (s.view_mode, s.filter, s.sort_col, s.sort_desc);
+    let default_view = view(&AppState::default());
+
+    let mut state = AppState::default();
+    state.vitals.hung_window_count = 1;
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1180.0, 200.0))
+        .build_ui_state(
+            |ui, state: &mut AppState| {
+                if let Some(vital) = cards::render_vital_cards(ui, state) {
+                    cards::apply_vital_click(state, vital);
+                }
+            },
+            state,
+        );
+    harness.run();
+    assert_eq!(view(harness.state()), default_view);
+
+    for (card, filter, sort) in [
+        ("CPU", CulpritFilter::All, SortColumn::Cpu),
+        ("MEMORY", CulpritFilter::All, SortColumn::Ram),
+        ("DISK", CulpritFilter::All, SortColumn::Disk),
+        ("GPU", CulpritFilter::All, SortColumn::Gpu),
+        ("UI & NET", CulpritFilter::Hung, SortColumn::Score),
+    ] {
+        harness.get_by_label(card).click();
+        harness.run();
+        assert_eq!(
+            view(harness.state()),
+            (ViewMode::AllProcesses, filter, sort, true),
+            "first click on {card}"
+        );
+
+        harness.get_by_label(card).click();
+        harness.run();
+        assert_eq!(
+            view(harness.state()),
+            default_view,
+            "second click on {card}"
+        );
+    }
 }

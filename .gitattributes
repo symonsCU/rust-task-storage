@@ -1,0 +1,7 @@
+# Store and check out text as LF so diffs show only real edits.
+* text=auto eol=lf
+
+*.ttf  binary
+*.ico  binary
+*.png  binary
+*.rgba binary

@@ -252,12 +252,8 @@ pub fn render_process_table(
 
         ui.separator();
 
-        if crate::ui::theme::ui_toggle_small(
-            ui,
-            state.group_mode == GroupMode::AppTree,
-            "App Tree",
-        )
-        .clicked()
+        if crate::ui::theme::ui_toggle_small(ui, state.group_mode == GroupMode::AppTree, "App Tree")
+            .clicked()
         {
             state.group_mode = GroupMode::AppTree;
             needs_rebuild = true;
@@ -391,268 +387,271 @@ pub fn render_process_table(
                 });
             })
             .body(|body| {
-            body.rows(text_height, row_count, |mut row| {
-                let row_id = state.display_order[row.index()];
-                match row_id {
-                    RowId::Group(gid) => {
-                        let Some(g) = state.groups.get(&gid) else {
-                            return;
-                        };
-                        let expanded = state.expanded_groups.contains(&gid);
-                        row.col(|ui| {
-                            if draw_expand_arrow(ui, expanded) {
-                                toggle_group = Some(gid);
-                            }
-                            let group_exe = g
-                                .root_key
-                                .and_then(|rk| state.processes.get(&rk))
-                                .or_else(|| {
-                                    g.children
-                                        .iter()
-                                        .find_map(|ck| state.processes.get(ck))
-                                })
-                                .and_then(|p| p.exe_path.as_deref());
-                            let group_sys = g
-                                .root_key
-                                .and_then(|rk| state.processes.get(&rk))
-                                .is_some_and(|p| p.policy == TerminationPolicy::Blocked);
-                            icon_cache.draw(ui, group_exe, group_sys, 16.0);
-                            let label = format!("{} ({})", g.display_name, g.children.len());
-                            if ui
-                                .add(
-                                    egui::Label::new(RichText::new(label).strong())
-                                        .sense(Sense::click()),
-                                )
-                                .clicked()
-                            {
-                                toggle_group = Some(gid);
-                            }
-                        });
-                        row.col(|ui| {
-                            render_score_badges(ui, g.max_score, g.combined_flags, &[]);
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format!("{:.1}%", g.total_cpu_pct));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format!("{:.1}%", g.total_gpu_pct));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(g.total_private_ws));
-                        });
-                        row.col(|ui| {
-                            ui.monospace(format_bps(g.total_io_bps));
-                        });
-                        row.col(|ui| {
-                            if let Some(rk) = g.root_key {
-                                if ui.small_button("Inspect").clicked() {
-                                    select_key = Some(rk);
-                                }
-                            } else if ui
-                                .small_button(if expanded { "Collapse" } else { "Expand" })
-                                .clicked()
-                            {
-                                toggle_group = Some(gid);
-                            }
-                        });
-                    }
-                    RowId::Process(key) => {
-                        let Some(p) = state.processes.get(&key) else {
-                            return;
-                        };
-                        let is_selected = state.selected == Some(key);
-                        row.set_selected(is_selected);
-
-                        let is_indented = state.group_mode == GroupMode::AppTree
-                            && state.groups.values().any(|g| {
-                                g.children.len() > 1
-                                    && state.expanded_groups.contains(&g.group_id)
-                                    && g.children.contains(&key)
-                            });
-
-                        row.col(|ui| {
-                            if state.group_mode == GroupMode::AppTree {
-                                if is_indented {
-                                    ui.add_space(18.0);
-                                } else {
-                                    // Reserve the expand-arrow gutter so ungrouped rows align with grouped ones.
-                                    ui.add_space(16.0);
-                                }
-                            }
-                            icon_cache.draw(
-                                ui,
-                                p.exe_path.as_deref(),
-                                p.policy == TerminationPolicy::Blocked,
-                                16.0,
-                            );
-                            let mut text = if !p.alive {
-                                RichText::new(format!("{} (PID {}) [Exited]", p.name, p.key.pid))
-                                    .color(Color32::from_rgb(120, 125, 135))
-                            } else if p.is_hung {
-                                RichText::new(format!("{} ({})", p.name, p.key.pid))
-                                    .color(Color32::from_rgb(248, 113, 113))
-                                    .strong()
-                            } else {
-                                RichText::new(format!("{} ({})", p.name, p.key.pid))
+                body.rows(text_height, row_count, |mut row| {
+                    let row_id = state.display_order[row.index()];
+                    match row_id {
+                        RowId::Group(gid) => {
+                            let Some(g) = state.groups.get(&gid) else {
+                                return;
                             };
-                            if is_selected {
-                                text = text.strong();
-                            }
-                            let name_resp = ui.add(egui::Label::new(text).sense(Sense::click()));
-                            if name_resp.clicked() {
-                                select_key = Some(key);
-                            }
-                            name_resp.context_menu(|ui| {
-                                if ui.button("Inspect Details").clicked() {
-                                    select_key = Some(key);
-                                    ui.close();
+                            let expanded = state.expanded_groups.contains(&gid);
+                            row.col(|ui| {
+                                if draw_expand_arrow(ui, expanded) {
+                                    toggle_group = Some(gid);
                                 }
-                                if p.alive && p.policy != TerminationPolicy::Blocked {
-                                    if let Some(hwnd) = p.close_hwnd {
-                                        if ui.button("Graceful Close").clicked() {
-                                            close_req = Some((p.key, hwnd, p.name.to_string()));
+                                let group_exe = g
+                                    .root_key
+                                    .and_then(|rk| state.processes.get(&rk))
+                                    .or_else(|| {
+                                        g.children.iter().find_map(|ck| state.processes.get(ck))
+                                    })
+                                    .and_then(|p| p.exe_path.as_deref());
+                                let group_sys = g
+                                    .root_key
+                                    .and_then(|rk| state.processes.get(&rk))
+                                    .is_some_and(|p| p.policy == TerminationPolicy::Blocked);
+                                icon_cache.draw(ui, group_exe, group_sys, 16.0);
+                                let label = format!("{} ({})", g.display_name, g.children.len());
+                                if ui
+                                    .add(
+                                        egui::Label::new(RichText::new(label).strong())
+                                            .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    toggle_group = Some(gid);
+                                }
+                            });
+                            row.col(|ui| {
+                                render_score_badges(ui, g.max_score, g.combined_flags, &[]);
+                            });
+                            row.col(|ui| {
+                                ui.monospace(format!("{:.1}%", g.total_cpu_pct));
+                            });
+                            row.col(|ui| {
+                                ui.monospace(format!("{:.1}%", g.total_gpu_pct));
+                            });
+                            row.col(|ui| {
+                                ui.monospace(format_bytes(g.total_private_ws));
+                            });
+                            row.col(|ui| {
+                                ui.monospace(format_bps(g.total_io_bps));
+                            });
+                            row.col(|ui| {
+                                if let Some(rk) = g.root_key {
+                                    if ui.small_button("Inspect").clicked() {
+                                        select_key = Some(rk);
+                                    }
+                                } else if ui
+                                    .small_button(if expanded { "Collapse" } else { "Expand" })
+                                    .clicked()
+                                {
+                                    toggle_group = Some(gid);
+                                }
+                            });
+                        }
+                        RowId::Process(key) => {
+                            let Some(p) = state.processes.get(&key) else {
+                                return;
+                            };
+                            let is_selected = state.selected == Some(key);
+                            row.set_selected(is_selected);
+
+                            let is_indented = state.group_mode == GroupMode::AppTree
+                                && state.groups.values().any(|g| {
+                                    g.children.len() > 1
+                                        && state.expanded_groups.contains(&g.group_id)
+                                        && g.children.contains(&key)
+                                });
+
+                            row.col(|ui| {
+                                if state.group_mode == GroupMode::AppTree {
+                                    if is_indented {
+                                        ui.add_space(18.0);
+                                    } else {
+                                        // Reserve the expand-arrow gutter so ungrouped rows align with grouped ones.
+                                        ui.add_space(16.0);
+                                    }
+                                }
+                                icon_cache.draw(
+                                    ui,
+                                    p.exe_path.as_deref(),
+                                    p.policy == TerminationPolicy::Blocked,
+                                    16.0,
+                                );
+                                let mut text = if !p.alive {
+                                    RichText::new(format!(
+                                        "{} (PID {}) [Exited]",
+                                        p.name, p.key.pid
+                                    ))
+                                    .color(Color32::from_rgb(120, 125, 135))
+                                } else if p.is_hung {
+                                    RichText::new(format!("{} ({})", p.name, p.key.pid))
+                                        .color(Color32::from_rgb(248, 113, 113))
+                                        .strong()
+                                } else {
+                                    RichText::new(format!("{} ({})", p.name, p.key.pid))
+                                };
+                                if is_selected {
+                                    text = text.strong();
+                                }
+                                let name_resp =
+                                    ui.add(egui::Label::new(text).sense(Sense::click()));
+                                if name_resp.clicked() {
+                                    select_key = Some(key);
+                                }
+                                name_resp.context_menu(|ui| {
+                                    if ui.button("Inspect Details").clicked() {
+                                        select_key = Some(key);
+                                        ui.close();
+                                    }
+                                    if p.alive && p.policy != TerminationPolicy::Blocked {
+                                        if let Some(hwnd) = p.close_hwnd {
+                                            if ui.button("Graceful Close").clicked() {
+                                                close_req = Some((p.key, hwnd, p.name.to_string()));
+                                                ui.close();
+                                            }
+                                        }
+                                        if ui.button("Force Kill...").clicked() {
+                                            confirm_req = Some(ConfirmEndDialog {
+                                                key: p.key,
+                                                name: p.name.to_string(),
+                                                window_title: p
+                                                    .window_title
+                                                    .as_ref()
+                                                    .map(|s| s.to_string()),
+                                                policy: p.policy,
+                                                kind: ConfirmKind::ForceKill,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("End Process Tree...").clicked() {
+                                            confirm_req = Some(ConfirmEndDialog {
+                                                key: p.key,
+                                                name: p.name.to_string(),
+                                                window_title: p
+                                                    .window_title
+                                                    .as_ref()
+                                                    .map(|s| s.to_string()),
+                                                policy: p.policy,
+                                                kind: ConfirmKind::EndTree,
+                                            });
                                             ui.close();
                                         }
                                     }
-                                    if ui.button("Force Kill...").clicked() {
-                                        confirm_req = Some(ConfirmEndDialog {
-                                            key: p.key,
-                                            name: p.name.to_string(),
-                                            window_title: p
-                                                .window_title
-                                                .as_ref()
-                                                .map(|s| s.to_string()),
-                                            policy: p.policy,
-                                            kind: ConfirmKind::ForceKill,
-                                        });
-                                        ui.close();
+                                    if let Some(path) = &p.exe_path {
+                                        if ui.button("Open File Location").clicked() {
+                                            let _ = cmd_tx.send(SamplerCmd::ExecuteAction(
+                                                ProcessAction::OpenFolder {
+                                                    path: path.to_string(),
+                                                },
+                                            ));
+                                            ui.close();
+                                        }
                                     }
-                                    if ui.button("End Process Tree...").clicked() {
-                                        confirm_req = Some(ConfirmEndDialog {
-                                            key: p.key,
-                                            name: p.name.to_string(),
-                                            window_title: p
-                                                .window_title
-                                                .as_ref()
-                                                .map(|s| s.to_string()),
-                                            policy: p.policy,
-                                            kind: ConfirmKind::EndTree,
-                                        });
-                                        ui.close();
-                                    }
+                                });
+                                if let Some(title) = &p.window_title {
+                                    let short: String = title.chars().take(28).collect();
+                                    ui.label(
+                                        RichText::new(format!("— {short}"))
+                                            .small()
+                                            .color(Color32::from_rgb(135, 145, 160)),
+                                    );
                                 }
-                                if let Some(path) = &p.exe_path {
-                                    if ui.button("Open File Location").clicked() {
-                                        let _ = cmd_tx.send(SamplerCmd::ExecuteAction(
-                                            ProcessAction::OpenFolder {
-                                                path: path.to_string(),
+                            });
+
+                            row.col(|ui| {
+                                render_score_badges(ui, p.sluggish_score, p.flags, &p.reasons);
+                            });
+
+                            row.col(|ui| {
+                                ui.monospace(format!("{:.1}%", p.cpu_pct));
+                            });
+
+                            row.col(|ui| {
+                                ui.monospace(format!("{:.1}%", p.gpu_pct));
+                            });
+
+                            row.col(|ui| {
+                                ui.monospace(format_bytes(p.private_ws_bytes));
+                            });
+
+                            row.col(|ui| {
+                                ui.monospace(format_bps(
+                                    p.io_read_bps.saturating_add(p.io_write_bps),
+                                ));
+                            });
+
+                            row.col(|ui| {
+                                if !p.alive {
+                                    ui.label(RichText::new("Exited").small().color(Color32::GRAY));
+                                } else if p.policy == TerminationPolicy::Blocked {
+                                    ui.label(
+                                        RichText::new("System")
+                                            .small()
+                                            .color(Color32::from_rgb(120, 130, 145)),
+                                    );
+                                } else if p.access == AccessState::ProtectedPpl {
+                                    ui.label(
+                                        RichText::new("PPL")
+                                            .small()
+                                            .color(Color32::from_rgb(245, 158, 11)),
+                                    );
+                                } else if p.has_visible_window && !p.is_hung {
+                                    if let Some(hwnd) = p.close_hwnd {
+                                        if ui.small_button("Close").clicked() {
+                                            close_req = Some((p.key, hwnd, p.name.to_string()));
+                                        }
+                                    }
+                                    if ui.small_button("Kill").clicked() {
+                                        confirm_req = Some(ConfirmEndDialog {
+                                            key: p.key,
+                                            name: p.name.to_string(),
+                                            window_title: p
+                                                .window_title
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            policy: p.policy,
+                                            kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
+                                                ConfirmKind::RestartExplorer
+                                            } else {
+                                                ConfirmKind::ForceKill
                                             },
-                                        ));
-                                        ui.close();
+                                        });
+                                    }
+                                } else {
+                                    let kill_btn = if p.is_hung {
+                                        egui::Button::new(
+                                            RichText::new("Force Kill")
+                                                .small()
+                                                .color(crate::ui::theme::STATUS_ERR),
+                                        )
+                                        .fill(crate::ui::theme::STATUS_ERR_BG)
+                                    } else {
+                                        egui::Button::new(RichText::new("End").small())
+                                    };
+                                    if ui.add(kill_btn).clicked() {
+                                        confirm_req = Some(ConfirmEndDialog {
+                                            key: p.key,
+                                            name: p.name.to_string(),
+                                            window_title: p
+                                                .window_title
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            policy: p.policy,
+                                            kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
+                                                ConfirmKind::RestartExplorer
+                                            } else {
+                                                ConfirmKind::ForceKill
+                                            },
+                                        });
                                     }
                                 }
                             });
-                            if let Some(title) = &p.window_title {
-                                let short: String = title.chars().take(28).collect();
-                                ui.label(
-                                    RichText::new(format!("— {short}"))
-                                        .small()
-                                        .color(Color32::from_rgb(135, 145, 160)),
-                                );
-                            }
-                        });
-
-                        row.col(|ui| {
-                            render_score_badges(ui, p.sluggish_score, p.flags, &p.reasons);
-                        });
-
-                        row.col(|ui| {
-                            ui.monospace(format!("{:.1}%", p.cpu_pct));
-                        });
-
-                        row.col(|ui| {
-                            ui.monospace(format!("{:.1}%", p.gpu_pct));
-                        });
-
-                        row.col(|ui| {
-                            ui.monospace(format_bytes(p.private_ws_bytes));
-                        });
-
-                        row.col(|ui| {
-                            ui.monospace(format_bps(p.io_read_bps.saturating_add(p.io_write_bps)));
-                        });
-
-                        row.col(|ui| {
-                            if !p.alive {
-                                ui.label(RichText::new("Exited").small().color(Color32::GRAY));
-                            } else if p.policy == TerminationPolicy::Blocked {
-                                ui.label(
-                                    RichText::new("System")
-                                        .small()
-                                        .color(Color32::from_rgb(120, 130, 145)),
-                                );
-                            } else if p.access == AccessState::ProtectedPpl {
-                                ui.label(
-                                    RichText::new("PPL")
-                                        .small()
-                                        .color(Color32::from_rgb(245, 158, 11)),
-                                );
-                            } else if p.has_visible_window && !p.is_hung {
-                                if let Some(hwnd) = p.close_hwnd {
-                                    if ui.small_button("Close").clicked() {
-                                        close_req = Some((p.key, hwnd, p.name.to_string()));
-                                    }
-                                }
-                                if ui.small_button("Kill").clicked() {
-                                    confirm_req = Some(ConfirmEndDialog {
-                                        key: p.key,
-                                        name: p.name.to_string(),
-                                        window_title: p
-                                            .window_title
-                                            .as_ref()
-                                            .map(|s| s.to_string()),
-                                        policy: p.policy,
-                                        kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
-                                            ConfirmKind::RestartExplorer
-                                        } else {
-                                            ConfirmKind::ForceKill
-                                        },
-                                    });
-                                }
-                            } else {
-                                let kill_btn = if p.is_hung {
-                                    egui::Button::new(
-                                        RichText::new("Force Kill")
-                                            .small()
-                                            .color(crate::ui::theme::STATUS_ERR),
-                                    )
-                                    .fill(crate::ui::theme::STATUS_ERR_BG)
-                                } else {
-                                    egui::Button::new(RichText::new("End").small())
-                                };
-                                if ui.add(kill_btn).clicked() {
-                                    confirm_req = Some(ConfirmEndDialog {
-                                        key: p.key,
-                                        name: p.name.to_string(),
-                                        window_title: p
-                                            .window_title
-                                            .as_ref()
-                                            .map(|s| s.to_string()),
-                                        policy: p.policy,
-                                        kind: if p.name.eq_ignore_ascii_case("explorer.exe") {
-                                            ConfirmKind::RestartExplorer
-                                        } else {
-                                            ConfirmKind::ForceKill
-                                        },
-                                    });
-                                }
-                            }
-                        });
+                        }
                     }
-                }
+                });
             });
-        });
-
     }
 
     if let Some(col) = sort_click {
@@ -710,8 +709,12 @@ fn sort_header(ui: &mut Ui, label: &str, col: SortColumn, state: &AppState) -> b
         crate::ui::theme::TEXT_MUTED
     };
     ui.add(
-        egui::Button::new(RichText::new(format!("{label}{arrow}")).size(10.5).color(color))
-            .frame(false),
+        egui::Button::new(
+            RichText::new(format!("{label}{arrow}"))
+                .size(10.5)
+                .color(color),
+        )
+        .frame(false),
     )
     .clicked()
 }
