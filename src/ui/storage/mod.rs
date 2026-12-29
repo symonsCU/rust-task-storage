@@ -125,6 +125,7 @@ impl StorageTabController {
                     self.state.tree = Some(Arc::new(tree));
                     self.tree_gen = self.tree_gen.wrapping_add(1);
                     self.rows_dirty = true;
+                    self.discard_old_tree_references();
                 }
                 ScanEvent::Cancelled => {
                     self.state.scanning = false;
@@ -240,7 +241,11 @@ impl StorageTabController {
                             g.files.retain(|f| !rec_set.contains(&f.node_id));
                         }
                     }
+                    let groups_before = self.dup_groups.len();
                     self.dup_groups.retain(|g| g.files.len() >= 2);
+                    if self.dup_groups.len() != groups_before {
+                        self.close_dup_confirm();
+                    }
                     if let Some((path, err)) = failed_path {
                         self.state.status_message = Some((err, true));
                         if path.exists() {
@@ -270,6 +275,7 @@ impl StorageTabController {
                     self.dup_cancel = None;
                     self.dup_progress = None;
                     self.dup_groups = groups;
+                    self.close_dup_confirm();
                 }
                 DupEvent::Cancelled => {
                     self.dup_scanning = false;
@@ -284,6 +290,38 @@ impl StorageTabController {
                     self.state.status_message = Some((err, true));
                 }
             }
+        }
+    }
+
+    /// Drops everything that holds node IDs of the previous tree, where the same IDs now mean
+    /// other files.
+    fn discard_old_tree_references(&mut self) {
+        if let Some(cancel) = self.dup_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // The old scan may still send results before it stops. It keeps the old sender, so they
+        // go nowhere.
+        (self.dup_tx, self.dup_rx) = mpsc::channel();
+        self.dup_scanning = false;
+        self.dup_progress = None;
+        self.dup_groups.clear();
+
+        self.close_dup_confirm();
+        if let Some(
+            StorageConfirmAction::RecycleNode(_) | StorageConfirmAction::PermanentDeleteNode(_),
+        ) = self.state.confirm.as_ref().map(|c| c.action)
+        {
+            self.state.confirm = None;
+        }
+    }
+
+    /// The dialog refers to a duplicate group by its position, so it must not outlive a change to
+    /// the list.
+    fn close_dup_confirm(&mut self) {
+        if let Some(StorageConfirmAction::RecycleDupExtras(_)) =
+            self.state.confirm.as_ref().map(|c| c.action)
+        {
+            self.state.confirm = None;
         }
     }
 
@@ -491,7 +529,131 @@ impl Default for StorageTabController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::model::StorageTree;
+    use crate::storage::model::{DupFile, StorageTree};
+
+    fn tree_of(names: &[&str]) -> StorageTree {
+        let mut tree = StorageTree {
+            root_path: r"C:\Sample".into(),
+            ..Default::default()
+        };
+        let root = tree.push_node(None, r"C:\Sample", true, 0, 0);
+        for name in names {
+            tree.push_node(Some(root), name, false, 10, 0);
+        }
+        tree.finalize();
+        tree
+    }
+
+    fn group(hash: &str) -> DuplicateGroup {
+        let file = |node_id: usize| DupFile {
+            node_id,
+            path: PathBuf::from(format!(r"C:\Sample\{hash}_{node_id}")),
+            modified_unix_secs: 0,
+        };
+        DuplicateGroup {
+            hash_hex: hash.into(),
+            file_size: 10,
+            files: vec![file(1), file(2)],
+        }
+    }
+
+    fn confirm(action: StorageConfirmAction) -> Option<StorageConfirmModal> {
+        Some(StorageConfirmModal {
+            action,
+            title: String::new(),
+            target_label: String::new(),
+            detail: String::new(),
+            is_critical_path: false,
+        })
+    }
+
+    #[test]
+    fn rescan_drops_duplicate_results_of_the_old_tree() {
+        let ctx = egui::Context::default();
+        let mut ctrl = StorageTabController::new();
+        ctrl.state.tree = Some(Arc::new(tree_of(&["a", "b"])));
+        ctrl.dup_groups = vec![group("shown")];
+        let cancel = Arc::new(AtomicBool::new(false));
+        ctrl.dup_scanning = true;
+        ctrl.dup_cancel = Some(Arc::clone(&cancel));
+        let old_scan = ctrl.dup_tx.clone();
+
+        ctrl.scan_tx
+            .send(ScanEvent::Completed(tree_of(&["c", "d"])))
+            .unwrap();
+        ctrl.poll_events(&ctx);
+        assert!(ctrl.dup_groups.is_empty());
+        assert!(!ctrl.dup_scanning);
+        assert!(cancel.load(Ordering::Relaxed));
+
+        // The old scan may finish before it notices the cancel, even after a new one has started.
+        ctrl.dup_scanning = true;
+        let _ = old_scan.send(DupEvent::Completed(vec![group("late")]));
+        ctrl.poll_events(&ctx);
+        assert!(ctrl.dup_groups.is_empty());
+        assert!(ctrl.dup_scanning);
+
+        ctrl.dup_tx
+            .send(DupEvent::Completed(vec![group("new")]))
+            .unwrap();
+        ctrl.poll_events(&ctx);
+        assert_eq!(ctrl.dup_groups[0].hash_hex, "new");
+    }
+
+    #[test]
+    fn rescan_closes_dialogs_that_refer_to_the_old_tree() {
+        let ctx = egui::Context::default();
+        for (action, stays_open) in [
+            (StorageConfirmAction::RecycleNode(1), false),
+            (StorageConfirmAction::PermanentDeleteNode(1), false),
+            (StorageConfirmAction::RecycleDupExtras(0), false),
+            (StorageConfirmAction::UninstallProgram(0), true),
+        ] {
+            let mut ctrl = StorageTabController::new();
+            ctrl.state.tree = Some(Arc::new(tree_of(&["a", "b"])));
+            ctrl.state.confirm = confirm(action);
+            ctrl.scan_tx
+                .send(ScanEvent::Completed(tree_of(&["c", "d"])))
+                .unwrap();
+            ctrl.poll_events(&ctx);
+            assert_eq!(ctrl.state.confirm.is_some(), stays_open, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn recycle_dialog_closes_when_the_group_list_changes() {
+        let ctx = egui::Context::default();
+        let mut ctrl = StorageTabController::new();
+        ctrl.state.tree = Some(Arc::new(tree_of(&["a", "b"])));
+
+        // Recycling the first group finishes while the dialog for the second one is open.
+        ctrl.dup_groups = vec![group("first"), group("second"), group("third")];
+        ctrl.state.confirm = confirm(StorageConfirmAction::RecycleDupExtras(1));
+        ctrl.worker_tx
+            .send(StorageWorkerEvent::DupRecycleCompleted {
+                tree_gen: ctrl.tree_gen,
+                group_hash: "first".into(),
+                recycled_node_ids: vec![2],
+                failed_path: None,
+            })
+            .unwrap();
+        ctrl.poll_events(&ctx);
+        assert_eq!(ctrl.dup_groups.len(), 2);
+        assert!(ctrl.state.confirm.is_none());
+
+        // A new duplicate scan replaces the list. A file dialog does not depend on it.
+        for (action, stays_open) in [
+            (StorageConfirmAction::RecycleDupExtras(0), false),
+            (StorageConfirmAction::RecycleNode(1), true),
+        ] {
+            ctrl.state.confirm = confirm(action);
+            ctrl.dup_tx
+                .send(DupEvent::Completed(vec![group("other")]))
+                .unwrap();
+            ctrl.poll_events(&ctx);
+            assert_eq!(ctrl.state.confirm.is_some(), stays_open, "{action:?}");
+        }
+    }
 
     #[test]
     fn delete_during_duplicate_scan_start_waits_and_never_copies_the_tree() {
