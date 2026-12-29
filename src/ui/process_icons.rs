@@ -99,8 +99,10 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: `wide` is null-terminated UTF-16 and `shfi` is zero-initialized matching `size_of::<SHFILEINFOW>()`.
+    // SAFETY: `SHFILEINFOW` is a plain C struct (null handle, integers, `u16` arrays), so all-zeroes is valid.
     let mut shfi: SHFILEINFOW = unsafe { zeroed() };
+    // SAFETY: `wide` is null-terminated UTF-16 that outlives the call, and `shfi` is a writable
+    // `SHFILEINFOW` whose exact size is passed.
     let ok = unsafe {
         SHGetFileInfoW(
             wide.as_ptr(),
@@ -115,15 +117,19 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
     }
 
     let result = (|| {
-        // SAFETY: `shfi.hIcon` is a valid icon handle returned by `SHGetFileInfoW`.
+        // SAFETY: `ICONINFO` is a plain C struct (integers and null bitmap handles), so all-zeroes is valid.
         let mut info: ICONINFO = unsafe { zeroed() };
+        // SAFETY: `shfi.hIcon` is the non-null icon returned by `SHGetFileInfoW`, not yet destroyed,
+        // and `info` is a writable `ICONINFO`.
         if unsafe { GetIconInfo(shfi.hIcon, &mut info) } == 0 {
             return None;
         }
 
         let res = if !info.hbmColor.is_null() {
-            // SAFETY: `info.hbmColor` is a valid GDI bitmap handle returned by `GetIconInfo`.
+            // SAFETY: `BITMAP` is a plain C struct (integers and a null pointer), so all-zeroes is valid.
             let mut bm: BITMAP = unsafe { zeroed() };
+            // SAFETY: `info.hbmColor` is a non-null bitmap from `GetIconInfo`, not yet deleted, and `bm`
+            // is writable for the `size_of::<BITMAP>()` bytes passed.
             let got = unsafe {
                 GetObjectW(
                     info.hbmColor,
@@ -139,6 +145,7 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
             {
                 let w = bm.bmWidth as usize;
                 let h = bm.bmHeight as usize;
+                // SAFETY: `BITMAPINFO` is a plain C struct of integers, so all-zeroes is valid.
                 let mut bmi: BITMAPINFO = unsafe { zeroed() };
                 bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
                 bmi.bmiHeader.biWidth = bm.bmWidth;
@@ -149,10 +156,12 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
                 bmi.bmiHeader.biCompression = BI_RGB;
 
                 let mut bgra = vec![0u8; w * h * 4];
-                // SAFETY: `GetDC(null)` acquires the screen DC and is always released below.
+                // SAFETY: A null window asks for the screen DC. A non-null result is released below.
                 let hdc = unsafe { GetDC(std::ptr::null_mut()) };
                 let lines = if !hdc.is_null() {
-                    // SAFETY: `bgra` holds exactly `w * h * 4` bytes matching `bmi`.
+                    // SAFETY: `hdc` and `info.hbmColor` are live handles, and the bitmap is not selected into
+                    // a DC. `bmi` asks for `h` rows of `w` 32-bit pixels, exactly the `w * h * 4` bytes
+                    // in `bgra`. `BI_RGB` at 32 bits writes no color table past `bmi`.
                     let n = unsafe {
                         GetDIBits(
                             hdc,
@@ -164,6 +173,8 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
                             DIB_RGB_COLORS,
                         )
                     };
+                    // SAFETY: `hdc` came from `GetDC(null)` on this thread and is released exactly once,
+                    // with the same null window.
                     unsafe {
                         ReleaseDC(std::ptr::null_mut(), hdc);
                     }
@@ -173,9 +184,10 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
                 };
 
                 if lines > 0 {
-                    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+                    let (pixels, _) = bgra.as_chunks::<4>();
+                    let has_alpha = pixels.iter().any(|p| p[3] != 0);
                     let mut rgba = Vec::with_capacity(w * h * 4);
-                    for p in bgra.chunks_exact(4) {
+                    for p in pixels {
                         rgba.push(p[2]); // R
                         rgba.push(p[1]); // G
                         rgba.push(p[0]); // B
@@ -192,7 +204,8 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
             None
         };
 
-        // SAFETY: Bitmaps returned by `GetIconInfo` are owned by the caller and must be deleted.
+        // SAFETY: `GetIconInfo` gave us ownership of both bitmaps. Neither is selected into a DC or
+        // used after this, and each non-null handle is deleted once.
         unsafe {
             if !info.hbmColor.is_null() {
                 DeleteObject(info.hbmColor);
@@ -204,7 +217,8 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
         res
     })();
 
-    // SAFETY: `shfi.hIcon` was created by `SHGetFileInfoW` and must be destroyed by the caller.
+    // SAFETY: `SHGetFileInfoW` gave us ownership of the non-null `shfi.hIcon`. It is destroyed once
+    // and not used afterwards.
     unsafe {
         DestroyIcon(shfi.hIcon);
     }
