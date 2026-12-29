@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 use crate::model::{AppState, CulpritFilter, RingBuffer, SortColumn, ViewMode};
 use crate::ui::{table, theme};
@@ -339,7 +341,8 @@ pub fn render_vital_cards(ui: &mut Ui, state: &AppState) -> Option<VitalKind> {
     // Paint clean top & bottom single-pixel hairlines across the whole strip.
     let r = strip.rect;
     let stroke = Stroke::new(1.0, theme::BORDER_HAIRLINE);
-    ui.painter().line_segment([r.left_top(), r.right_top()], stroke);
+    ui.painter()
+        .line_segment([r.left_top(), r.right_top()], stroke);
     ui.painter()
         .line_segment([r.left_bottom(), r.right_bottom()], stroke);
 
@@ -435,10 +438,8 @@ fn render_cell(
         } else {
             val_color
         };
-        ui.painter().line_segment(
-            [r.left_top(), r.right_top()],
-            Stroke::new(2.0, bar_color),
-        );
+        ui.painter()
+            .line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, bar_color));
     }
 
     if right_divider {
@@ -448,11 +449,7 @@ fn render_cell(
         );
     }
 
-    let interact = ui.interact(
-        r,
-        ui.scope_id().with(("vital_cell", title)),
-        Sense::click(),
-    );
+    let interact = ui.interact(r, ui.scope_id().with(("vital_cell", title)), Sense::click());
     let resp = interact
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
@@ -486,7 +483,10 @@ fn draw_meter_bar(ui: &mut Ui, current: f32, peak: f32, max_val: f32, fill_color
     if peak_norm > 0.01 {
         let px = rect.left() + rect.width() * peak_norm;
         painter.line_segment(
-            [Pos2::new(px, rect.top() - 2.0), Pos2::new(px, rect.bottom() + 2.0)],
+            [
+                Pos2::new(px, rect.top() - 2.0),
+                Pos2::new(px, rect.bottom() + 2.0),
+            ],
             Stroke::new(1.5, theme::TEXT_PRIMARY),
         );
     }

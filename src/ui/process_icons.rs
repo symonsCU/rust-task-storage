@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, CornerRadius, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+};
 
 use crate::ui::{icons, theme};
 
@@ -22,13 +24,7 @@ impl ProcessIconCache {
         self.loads_this_frame = 0;
     }
 
-    pub fn draw(
-        &mut self,
-        ui: &mut Ui,
-        exe_path: Option<&str>,
-        is_system: bool,
-        size: f32,
-    ) {
+    pub fn draw(&mut self, ui: &mut Ui, exe_path: Option<&str>, is_system: bool, size: f32) {
         let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
@@ -95,9 +91,7 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
-    use windows_sys::Win32::UI::Shell::{
-        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
-    };
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
     let wide: Vec<u16> = OsStr::new(path)
@@ -137,7 +131,11 @@ fn load_icon_image(path: &str) -> Option<egui::ColorImage> {
                     (&mut bm as *mut BITMAP).cast(),
                 )
             };
-            if got != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidth <= 64 && bm.bmHeight <= 64
+            if got != 0
+                && bm.bmWidth > 0
+                && bm.bmHeight > 0
+                && bm.bmWidth <= 64
+                && bm.bmHeight <= 64
             {
                 let w = bm.bmWidth as usize;
                 let h = bm.bmHeight as usize;

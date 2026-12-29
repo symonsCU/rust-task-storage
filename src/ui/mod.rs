@@ -480,8 +480,7 @@ impl eframe::App for PerfMonApp {
                     let resp = theme::notice_frame(stripe).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&toast.message).color(theme::TEXT_PRIMARY));
-                            if toast.show_admin_btn
-                                && ui.small_button("Restart as Admin").clicked()
+                            if toast.show_admin_btn && ui.small_button("Restart as Admin").clicked()
                             {
                                 let _ = self
                                     .sampler
@@ -625,22 +624,13 @@ mod tests {
         let mono = egui::FontId::monospace(13.0);
         for text in ["↑↓", "•·—", "łőș", "Ελλάδα", "Журнал", "Việt", "Հայ", "ქარ"]
         {
-            assert!(
-                ctx.fonts_mut(|f| f.has_glyphs(&prop, text)),
-                "prop: {text}"
-            );
-            assert!(
-                ctx.fonts_mut(|f| f.has_glyphs(&mono, text)),
-                "mono: {text}"
-            );
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&prop, text)), "prop: {text}");
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&mono, text)), "mono: {text}");
         }
         // These come from Segoe UI, which only exists on Windows.
         if std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf").exists() {
             for text in ["שלום", "مرحبا"] {
-                assert!(
-                    ctx.fonts_mut(|f| f.has_glyphs(&prop, text)),
-                    "prop: {text}"
-                );
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&prop, text)), "prop: {text}");
             }
         }
     }

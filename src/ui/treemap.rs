@@ -283,13 +283,18 @@ pub fn render_treemap(
             Color32::from_rgb(leaf.color.r() / 3, leaf.color.g() / 3, leaf.color.b() / 3)
         } else {
             // Desaturate extension colors toward slate so the treemap stays calm & cohesive.
-            let luma = (leaf.color.r() as u16 * 3 + leaf.color.g() as u16 * 6 + leaf.color.b() as u16)
-                / 10;
+            let luma =
+                (leaf.color.r() as u16 * 3 + leaf.color.g() as u16 * 6 + leaf.color.b() as u16)
+                    / 10;
             let mix = |c: u8| -> u8 {
                 let s = ((c as u16 * 4 + luma * 6) / 10).min(110);
                 s as u8
             };
-            Color32::from_rgb(mix(leaf.color.r()), mix(leaf.color.g()), mix(leaf.color.b()))
+            Color32::from_rgb(
+                mix(leaf.color.r()),
+                mix(leaf.color.g()),
+                mix(leaf.color.b()),
+            )
         };
 
         // Flat architectural tiles separated by crisp dark gaps (no 3D cushion bevels).
